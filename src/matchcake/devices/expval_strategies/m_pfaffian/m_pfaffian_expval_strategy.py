@@ -307,6 +307,8 @@ class MPfaffianExpvalStrategy(ExpvalStrategy):
                 pf_values = sector_pfaffian_features(
                     ext_cov_matrix, index_sets, dtype=r_dtype, chunk_size=chunk_size
                 )  # (..., n_terms)
+                # the features come back in the backend of the input, so a numpy matrix gives numpy values
+                pf_values = torch.as_tensor(qml.math.real(pf_values), dtype=r_dtype)
 
             scalar_coeffs_t = torch.as_tensor(scalar_coeffs, dtype=pf_values.dtype, device=pf_values.device)
             total_re = total_re + pf_values @ scalar_coeffs_t  # (...)
