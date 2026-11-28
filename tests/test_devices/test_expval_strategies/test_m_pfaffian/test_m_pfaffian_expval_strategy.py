@@ -1,4 +1,5 @@
 import itertools
+import warnings
 from typing import cast
 
 import numpy as np
@@ -17,6 +18,8 @@ from matchcake.operations.fermionic_swap import fSWAP
 from matchcake.operations.state_preparation.product_state import ProductState
 from matchcake.utils._pfaffian import signed_pfaffian
 from matchcake.utils.jordan_wigner import JordanWigner
+
+from ....configs import ATOL_SCALAR_COMPARISON
 
 ATOL = 1e-9
 
@@ -377,6 +380,36 @@ class TestMPfaffianExpvalStrategy:
         unchunked = float(self.strat(prod_state, H, extended_covariance_matrix=tilde_L))
         chunked = float(self.strat(prod_state, H, extended_covariance_matrix=tilde_L, pfaffian_chunk_size=chunk_size))
         np.testing.assert_allclose(chunked, unchunked, atol=ATOL)
+
+    @pytest.mark.parametrize("chunk_size", [None, 1])
+    @pytest.mark.parametrize("numpy_dtype", [np.float64, np.float32, np.complex128])
+    def test_numpy_extended_covariance_matrix(self, numpy_dtype, chunk_size):
+        """A numpy matrix reaches the Pfaffian sectors above two and gives a numpy result."""
+        n = 3
+        psi = random_product_state(n, seed=11)
+        wires = list(range(n))
+        prod_state = ProductState(psi, wires=wires)
+        psi_flat = np.array(prod_state.state_vector()).reshape(-1)
+        tilde_l_numpy = build_tilde_lambda(prod_state, wires).detach().numpy().astype(numpy_dtype)
+        tilde_l_torch = torch.from_numpy(tilde_l_numpy.copy())
+        # identity, a two-index term and a term whose Pfaffian is of size four
+        hamiltonian = qml.Hamiltonian(
+            [0.4, 0.5, -0.7],
+            [qml.Identity(0), qml.X(0) @ qml.X(1), qml.Z(0) @ qml.X(1) @ qml.Y(2)],
+        )
+        expected = sum(float(coeff) * brute_force_expval(psi_flat, op, n) for coeff, op in zip(*hamiltonian.terms()))
+        with warnings.catch_warnings():
+            warnings.simplefilter("error")
+            got = self.strat(
+                prod_state, hamiltonian, extended_covariance_matrix=tilde_l_numpy, pfaffian_chunk_size=chunk_size
+            )
+        got_torch = self.strat(
+            prod_state, hamiltonian, extended_covariance_matrix=tilde_l_torch, pfaffian_chunk_size=chunk_size
+        )
+        assert qml.math.get_interface(got) == "numpy"
+        assert np.asarray(got).dtype == np.asarray(got_torch).dtype
+        np.testing.assert_allclose(got, expected, atol=ATOL_SCALAR_COMPARISON)
+        np.testing.assert_array_equal(got, got_torch.detach().numpy())
 
     @pytest.mark.parametrize("n,seed", [(1, 0), (2, 1), (3, 2), (2, 3)])
     def test_single_qubit_xyz(self, n, seed):
