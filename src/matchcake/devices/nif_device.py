@@ -13,6 +13,7 @@ from pennylane import BasisState
 from pennylane.devices.execution_config import ExecutionConfig
 from pennylane.devices.preprocess import decompose
 from pennylane.exceptions import DeviceError
+from pennylane.math import Interface
 from pennylane.measurements import (
     DensityMatrixMP,
     ExpectationMP,
@@ -26,7 +27,7 @@ from pennylane.operation import Operation, StatePrepBase
 from pennylane.ops.op_math import Adjoint, Pow
 from pennylane.ops.qubit.observables import BasisStateProjector
 from pennylane.tape import QuantumScript
-from pennylane.transforms.core import CompilePipeline
+from pennylane.transforms.core import CompilePipeline, Transform
 from pennylane.wires import Wires
 
 from .. import utils
@@ -83,6 +84,63 @@ from .star_state_finding_strategies import (
     StarStateFindingStrategy,
     get_star_state_finding_strategy,
 )
+
+
+def _is_traced(parameter: Any) -> bool:
+    """Return whether a gate parameter is being differentiated.
+
+    :param parameter: A gate parameter.
+    :type parameter: Any
+    :return: True for a torch tensor that requires a gradient while gradients are enabled, and for
+        a value traced by autograd, which is not a numpy array, unlike the PennyLane numpy tensors.
+    :rtype: bool
+    """
+    if isinstance(parameter, torch.Tensor):
+        return parameter.requires_grad and torch.is_grad_enabled()
+    return qml.math.get_interface(parameter) == "autograd" and not isinstance(parameter, np.ndarray)
+
+
+GRADIENT_TRANSFORM_NAMES = frozenset(
+    {
+        "parameter-shift",
+        "finite-diff",
+        "spsa",
+        "hadamard",
+        "reversed-hadamard",
+        "direct-hadamard",
+        "reversed-direct-hadamard",
+    }
+)
+
+
+@qml.transform
+def _reject_autograd_tracing(tape: QuantumScript, device_name: str) -> Tuple[List[QuantumScript], Any]:
+    """Raise when autograd traces a parameter of the circuit, which the device cannot differentiate.
+
+    The device computes with torch. A value traced by autograd cannot be converted to torch, so a
+    circuit differentiated by ``qml.grad`` would otherwise fail later with a less clear error. For a
+    circuit with shots, only the gate parameters are checked: the coefficients of its observables
+    multiply expectation values that PennyLane computes term by term, outside the device, so
+    autograd differentiates them.
+
+    :param tape: The circuit to check.
+    :type tape: QuantumScript
+    :param device_name: The name of the device, for the error message.
+    :type device_name: str
+    :return: The circuit, unchanged, and the function returning its result.
+    :rtype: Tuple[List[QuantumScript], Any]
+    :raises DeviceError: If a parameter of the circuit is traced by autograd.
+    """
+    if tape.shots:
+        parameters = [parameter for operation in tape.operations for parameter in operation.data]
+    else:
+        parameters = tape.get_parameters(trainable_only=False)
+    if any(not isinstance(parameter, torch.Tensor) and _is_traced(parameter) for parameter in parameters):
+        raise DeviceError(
+            f"{device_name} cannot be differentiated through autograd. Use torch tensors as parameters "
+            f"and differentiate with torch (interface='torch')."
+        )
+    return [tape], lambda results: results[0]
 
 
 class NonInteractingFermionicDevice(qml.devices.Device):
@@ -877,9 +935,20 @@ class NonInteractingFermionicDevice(qml.devices.Device):
         :return: A single result for a single circuit, or a tuple of results for a batch.
         :rtype: Union[Any, tuple]
         """
+        interface = Interface.AUTO if execution_config is None else Interface(execution_config.interface)
+        batch = [circuits] if isinstance(circuits, QuantumScript) else list(circuits)
+        if interface != Interface.NUMPY and any(
+            circuit.shots and any(_is_traced(parameter) for parameter in circuit.get_parameters(trainable_only=False))
+            for circuit in batch
+        ):
+            warnings.warn(
+                "The results of a circuit with shots are computed from samples, so backpropagation through them "
+                "gives no gradient. Use an analytic circuit (shots=None) to differentiate it.",
+                UserWarning,
+            )
         if isinstance(circuits, QuantumScript):
-            return self._execute_circuit(circuits)
-        return tuple(self._execute_circuit(c) for c in circuits)
+            return self._execute_circuit(circuits, interface)
+        return tuple(self._execute_circuit(c, interface) for c in batch)
 
     def execute_generator(
         self,
@@ -1204,8 +1273,9 @@ class NonInteractingFermionicDevice(qml.devices.Device):
     def preprocess_transforms(self, execution_config: Optional[ExecutionConfig] = None) -> CompilePipeline:
         """Return the compile pipeline for preprocessing circuits before execution.
 
-        The pipeline decomposes unsupported operations, splits circuits with non-commuting
-        observables (preserving BatchHamiltonian measurements), and expands broadcast dimensions.
+        The pipeline refuses circuits differentiated through autograd, decomposes unsupported
+        operations, splits circuits with non-commuting observables (preserving BatchHamiltonian
+        measurements), and expands broadcast dimensions.
 
         :param execution_config: Execution configuration options.
         :type execution_config: Optional[ExecutionConfig]
@@ -1213,6 +1283,7 @@ class NonInteractingFermionicDevice(qml.devices.Device):
         :rtype: CompilePipeline
         """
         program = CompilePipeline()
+        program.add_transform(_reject_autograd_tracing, device_name=self.name)
         program.add_transform(
             decompose,
             stopping_condition=self._stopping_condition,
@@ -1469,9 +1540,18 @@ class NonInteractingFermionicDevice(qml.devices.Device):
         :type circuit: Optional[QuantumScript]
         :return: The updated execution configuration.
         :rtype: ExecutionConfig
+        :raises DeviceError: If a gradient transform, such as parameter-shift or finite-diff, is
+            requested. The device differentiates by backpropagation only.
         """
         if config is None:
             config = ExecutionConfig()
+        gradient_method = config.gradient_method
+        if isinstance(gradient_method, Transform) or gradient_method in GRADIENT_TRANSFORM_NAMES:
+            name = gradient_method if isinstance(gradient_method, str) else gradient_method.__name__
+            raise DeviceError(
+                f"{self.name} does not support {name} gradients. It is differentiated by backpropagation "
+                f"only: use diff_method='backprop' (the default) on analytic circuits."
+            )
         if config.gradient_method in {"best", None}:
             config = _dataclass_replace(config, gradient_method="backprop")
         return config
@@ -1481,7 +1561,12 @@ class NonInteractingFermionicDevice(qml.devices.Device):
         execution_config: Optional[ExecutionConfig] = None,
         circuit: Optional[QuantumScript] = None,
     ) -> bool:
-        """Declare derivative support. Backpropagation is supported for analytic circuits.
+        """Declare derivative support. Backpropagation is the only supported method.
+
+        It is declared for circuits with shots too. PennyLane then gives the parameters to the
+        device as they are, so a circuit whose parameters are on a GPU is simulated on that GPU,
+        instead of falling back on parameter-shift, which converts the parameters to numpy arrays.
+        The results of a circuit with shots are computed from samples and carry no gradient.
 
         :param execution_config: The requested execution configuration.
         :type execution_config: Optional[ExecutionConfig]
@@ -1492,11 +1577,7 @@ class NonInteractingFermionicDevice(qml.devices.Device):
         """
         if execution_config is None:
             return True
-        if execution_config.gradient_method in {"backprop", "best"}:
-            if circuit is None:
-                return True
-            return not circuit.shots
-        return False
+        return execution_config.gradient_method in {"backprop", "best"}
 
     def update_p_bar(self, *args, **kwargs) -> None:
         """Update the progress bar by one step.
@@ -1757,11 +1838,15 @@ class NonInteractingFermionicDevice(qml.devices.Device):
         """
         return qml.math.einsum("...i,...i->...", self._asarray(a), self._asarray(b))
 
-    def _execute_circuit(self, circuit: QuantumScript) -> Any:
+    def _execute_circuit(self, circuit: QuantumScript, interface: Interface = Interface.AUTO) -> Any:
         """Execute a single preprocessed circuit and return its result.
 
         :param circuit: The circuit to execute.
         :type circuit: QuantumScript
+        :param interface: The interface of the execution. The results of a circuit with shots are
+            returned as torch tensors for the torch interface, and for the automatic interface when
+            the circuit has torch parameters.
+        :type interface: Interface
         :return: The measurement result(s) for the circuit.
         :rtype: Any
         """
@@ -1775,7 +1860,39 @@ class NonInteractingFermionicDevice(qml.devices.Device):
         if self._current_shots is not None:
             self._samples = self.generate_samples(self._measurement_bases(circuit.measurements))
         results = [self._process_measurement(m) for m in circuit.measurements]
+        if self._current_shots is not None:
+            torch_parameters = [
+                parameter
+                for parameter in circuit.get_parameters(trainable_only=False)
+                if isinstance(parameter, torch.Tensor)
+            ]
+            if interface == Interface.TORCH or (interface == Interface.AUTO and torch_parameters):
+                # the results go to an accelerator when a parameter is on one, as in the analytic path
+                torch_device = next(
+                    (parameter.device for parameter in torch_parameters if parameter.device.type != "cpu"),
+                    torch.device("cpu"),
+                )
+                results = [self._to_torch_results(result, torch_device) for result in results]
         return results[0] if len(results) == 1 else tuple(results)
+
+    def _to_torch_results(self, result: Any, torch_device: torch.device) -> Any:
+        """Convert the numpy arrays of a result computed from samples to torch tensors.
+
+        With backpropagation, PennyLane gives the results of the device to the user as they are,
+        so the device returns them in the interface of the execution.
+
+        :param result: The result of one measurement, possibly nested in tuples or lists.
+        :type result: Any
+        :param torch_device: The torch device of the tensors.
+        :type torch_device: torch.device
+        :return: The result, with its numpy arrays converted to torch tensors.
+        :rtype: Any
+        """
+        if isinstance(result, (tuple, list)):
+            return type(result)(self._to_torch_results(item, torch_device) for item in result)
+        if isinstance(result, (np.ndarray, np.generic)):
+            return torch.as_tensor(result, device=torch_device)
+        return result
 
     def _measurement_bases(self, measurements: Sequence[qml.measurements.MeasurementProcess]) -> Dict[Any, str]:
         """Find the Pauli basis in which each wire must be sampled for a set of measurements.
