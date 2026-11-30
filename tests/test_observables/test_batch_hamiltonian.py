@@ -24,3 +24,16 @@ class TestBatchHamiltonian:
         ops = [qml.PauliZ(0)]
         h = BatchHamiltonian([1.0], ops)
         assert h.name == "BatchHamiltonian"
+
+    def test_bind_new_parameters_keeps_the_class(self):
+        hamiltonian = BatchHamiltonian([0.5, 0.25], [qml.PauliZ(0), qml.Hermitian(np.eye(2), wires=1)])
+        new_matrix = np.array([[0.0, 1.0], [1.0, 0.0]])
+
+        bound = qml.ops.functions.bind_new_parameters(hamiltonian, [2.0, 3.0, new_matrix])
+
+        assert type(bound) is BatchHamiltonian
+        assert bound.wires == hamiltonian.wires
+        np.testing.assert_array_equal(bound.coeffs, [2.0, 3.0])
+        np.testing.assert_array_equal(bound.ops[1].data[0], new_matrix)
+        assert bound.ops[0] is hamiltonian.ops[0]
+        np.testing.assert_array_equal(hamiltonian.coeffs, [0.5, 0.25])

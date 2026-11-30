@@ -1,11 +1,13 @@
-from typing import Literal, Optional, Sequence
+from typing import Any, List, Literal, Optional, Sequence, Tuple
 
 import numpy as np
 import pennylane as qml
 import torch
+from pennylane.typing import TensorLike
 from pennylane.wires import Wires
 
 from .. import utils
+from ..utils.operators import split_angle_arguments
 from .matchgate_operation import MatchgateOperation
 from .single_particle_transition_matrices.single_particle_transition_matrix import (
     SingleParticleTransitionMatrixOperation,
@@ -16,68 +18,60 @@ from .single_particle_transition_matrices.sptm_comp_rzrz import SptmCompRzRz
 
 
 def _make_rot_matrix(param, direction: Literal["X", "Y", "Z"]):
-    param_shape = qml.math.shape(param)
-    ndim = len(param_shape)
-    if ndim not in [0, 1]:
-        raise ValueError(f"Invalid number of dimensions {len(param_shape)}.")
-    batch_size = param_shape[0] if ndim == 1 else 1
-    param = qml.math.reshape(param, (batch_size,))
-    matrix = qml.math.cast(qml.math.convert_like(np.zeros((batch_size, 2, 2)), param), dtype=complex)
+    """Return the matrix of the rotation of an angle around an axis, in the backend of the angle.
 
+    The entries are stacked and not written into a buffer, so that the angle can be traced by any library.
+
+    :param param: The angle, shape () or (batch,).
+    :param direction: The axis of the rotation.
+    :return: The rotation, shape (2, 2) or (batch, 2, 2), of dtype complex128.
+    """
+    ndim = len(qml.math.shape(param))
+    if ndim not in [0, 1]:
+        raise ValueError(f"Invalid number of dimensions {ndim}.")
+    half_angle = param / 2
+    cos, sin = qml.math.cos(half_angle), qml.math.sin(half_angle)
     if direction == "X":
-        matrix[:, 0, 0] = qml.math.cos(param / 2)
-        matrix[:, 0, 1] = -1j * qml.math.sin(param / 2)
-        matrix[:, 1, 0] = -1j * qml.math.sin(param / 2)
-        matrix[:, 1, 1] = qml.math.cos(param / 2)
+        rows = [[cos, -1j * sin], [-1j * sin, cos]]
     elif direction == "Y":
-        matrix[:, 0, 0] = qml.math.cos(param / 2)
-        matrix[:, 0, 1] = -qml.math.sin(param / 2)
-        matrix[:, 1, 0] = qml.math.sin(param / 2)
-        matrix[:, 1, 1] = qml.math.cos(param / 2)
+        rows = [[cos, -sin], [sin, cos]]
     elif direction == "Z":
-        matrix[:, 0, 0] = qml.math.exp(-1j * param / 2)
-        matrix[:, 1, 1] = qml.math.exp(1j * param / 2)
+        zero = qml.math.zeros_like(cos)
+        rows = [[qml.math.exp(-1j * half_angle), zero], [zero, qml.math.exp(1j * half_angle)]]
     else:
         raise ValueError(f"Invalid direction {direction}.")
-    if ndim == 0:
-        matrix = matrix[0]
-    return matrix
+    return SingleParticleTransitionMatrixOperation.matrix_from_rows(
+        [[qml.math.cast(entry, "complex128") for entry in row] for row in rows]
+    )
 
 
 def _make_complete_rot_matrix(
     params,
     directions: Sequence[Literal["X", "Y", "Z"]],
 ):
+    """Return the matchgate made of two rotations, in the backend of the angles.
+
+    :param params: The angles of the outer and of the inner rotation, shape (2,) or (batch, 2).
+    :param directions: The axes of the inner and of the outer rotation.
+    :return: The matchgate, shape (4, 4) or (batch, 4, 4), of dtype complex128.
+    """
     params_shape = qml.math.shape(params)
     ndim = len(params_shape)
     if ndim not in [1, 2]:
         raise ValueError(f"Invalid number of dimensions {ndim}.")
     if params_shape[-1] != len(directions) and params_shape[-1] != 2:
         raise ValueError(f"Number of parameters ({params_shape[-1]}) and directions ({len(directions)}) must be equal.")
-    batch_size = params_shape[0] if ndim == 2 else 1
-    matrix = qml.math.cast(qml.math.convert_like(np.zeros((batch_size, 4, 4)), params), dtype=complex)
-    outer_matrices = _make_rot_matrix(
-        params[..., 0],
-        directions[1],
+    outer = _make_rot_matrix(params[..., 0], directions[1])
+    inner = _make_rot_matrix(params[..., 1], directions[0])
+    zero = qml.math.zeros_like(outer[..., 0, 0])
+    return SingleParticleTransitionMatrixOperation.matrix_from_rows(
+        [
+            [outer[..., 0, 0], zero, zero, outer[..., 0, 1]],
+            [zero, inner[..., 0, 0], inner[..., 0, 1], zero],
+            [zero, inner[..., 1, 0], inner[..., 1, 1], zero],
+            [outer[..., 1, 0], zero, zero, outer[..., 1, 1]],
+        ]
     )
-    outer_matrices = qml.math.reshape(outer_matrices, (batch_size, 2, 2))
-    inner_matrices = _make_rot_matrix(
-        params[..., 1],
-        directions[0],
-    )
-    inner_matrices = qml.math.reshape(inner_matrices, (batch_size, 2, 2))
-    matrix[:, 0, 0] = outer_matrices[:, 0, 0]
-    matrix[:, 0, 3] = outer_matrices[:, 0, 1]
-    matrix[:, 1, 1] = inner_matrices[:, 0, 0]
-    matrix[:, 1, 2] = inner_matrices[:, 0, 1]
-    matrix[:, 2, 1] = inner_matrices[:, 1, 0]
-    matrix[:, 2, 2] = inner_matrices[:, 1, 1]
-    matrix[:, 3, 0] = outer_matrices[:, 1, 0]
-    matrix[:, 3, 3] = outer_matrices[:, 1, 1]
-
-    if ndim == 1:
-        matrix = matrix[0]
-    return matrix
 
 
 class CompRotation(MatchgateOperation):
@@ -91,7 +85,34 @@ class CompRotation(MatchgateOperation):
     """
 
     num_wires = 2
-    num_params = 1
+    num_params = 2
+    ndim_params = (0, 0)
+    grad_method = "A"
+
+    @staticmethod
+    def compute_matrix(*params, **hyperparams):
+        """Compute the matrix of the gate from its two angles.
+
+        :param params: The angles of the outer and of the inner rotation, each of shape () or (batch,).
+        :param hyperparams: The hyperparameters of the gate: ``directions``, the axes of the inner and
+            of the outer rotation.
+        :return: The matchgate, shape (4, 4) or (batch, 4, 4), in the backend of the angles.
+        """
+        angles = SingleParticleTransitionMatrixOperation.stack_angles(params)
+        return _make_complete_rot_matrix(angles, hyperparams["directions"])
+
+    @staticmethod
+    def _is_directions(value: Any) -> bool:
+        """Return whether a positional argument of the constructor is the directions of the gate.
+
+        :param value: A positional argument.
+        :type value: Any
+        :return: True for a string, or a list or tuple of strings.
+        :rtype: bool
+        """
+        if isinstance(value, str):
+            return True
+        return isinstance(value, (list, tuple)) and len(value) > 0 and all(isinstance(axis, str) for axis in value)
 
     @classmethod
     def random_params(cls, batch_size=None, **kwargs):
@@ -114,26 +135,38 @@ class CompRotation(MatchgateOperation):
         params = cls.random_params(batch_size=batch_size, dtype=dtype, device=device, seed=seed, **kwargs)
         return cls(params, wires=wires, dtype=dtype, device=device, **kwargs)
 
-    def __init__(self, params, directions: Sequence[Literal["X", "Y", "Z"]], wires=None, **kwargs):
-        shape = qml.math.shape(params)[-1:]
-        n_angles = shape[0]
-        if n_angles != 2:
-            raise ValueError(f"{self.__class__.__name__} requires 2 angles; got {n_angles}.")
-        if len(directions) != 2:
+    def __init__(self, *params, directions: Optional[Sequence[Literal["X", "Y", "Z"]]] = None, wires=None, **kwargs):
+        """Build the gate from its two angles and the axes of its two rotations.
+
+        :param params: The angles, as one array of shape (2,) or (batch, 2), or one by one, each of
+            shape () or (batch,). The directions and the wires may follow them.
+        :param directions: The axes of the inner and of the outer rotation.
+        :param wires: The two consecutive wires the gate acts on.
+        :param kwargs: Keyword arguments of :class:`MatchgateOperation`.
+        :raises ValueError: If the gate is not given two angles and two directions.
+        """
+        arguments = list(params)
+        if not arguments and "params" in kwargs:
+            arguments = [kwargs.pop("params")]
+        if directions is None and len(arguments) > 1 and self._is_directions(arguments[1]):
+            directions = arguments.pop(1)
+        if directions is None or len(directions) != 2:
             raise ValueError(f"{self.__class__.__name__} requires two directions; got {directions}.")
-        super().__init__(
-            _make_complete_rot_matrix(params, directions),
-            wires=wires,
-            _given_params=params,
-            _directions="".join(directions),
-            **kwargs,
-        )
-        self._given_params = params
-        self._directions = "".join(directions)
+        params_array, angles, wires = split_angle_arguments(arguments, wires, 2)
+        if params_array is not None:
+            shape = qml.math.shape(params_array)
+            n_angles = shape[-1] if shape else 1
+            if n_angles != 2:
+                raise ValueError(f"{self.__class__.__name__} requires 2 angles; got {n_angles}.")
+            if len(shape) > 2:
+                raise ValueError(f"Invalid number of dimensions {len(shape)}.")
+            angles = (params_array[..., 0], params_array[..., 1])
+        self._hyperparameters = {"directions": "".join(directions)}
+        self._init_from_gate_parameters(*(angles or ()), wires=wires, **kwargs)
 
     def get_implicit_parameters(self):
         with torch.no_grad():
-            params = self._given_params
+            params = qml.math.unwrap(self._given_params)
             is_real = utils.check_if_imag_is_zero(params)
             if is_real:
                 params = qml.math.cast(params, dtype=float)
@@ -233,6 +266,36 @@ class CompRotation(MatchgateOperation):
         param_string = ",\n".join(_format(p) for p in params)
         return f"{op_label}\n({param_string})"
 
+    @property
+    def parameter_frequencies(self) -> List[Tuple[float, float]]:
+        r"""The frequencies of the gate in each of its angles, for the parameter-shift rule.
+
+        Each angle rotates one of the two parity sectors and leaves the other one unchanged, so its
+        generator has the eigenvalues :math:`\pm 1/2` and :math:`0`.
+
+        :return: The frequencies of each angle.
+        :rtype: List[Tuple[float, float]]
+        """
+        return [(0.5, 1.0), (0.5, 1.0)]
+
+    @property
+    def _given_params(self) -> TensorLike:
+        """The two angles of the gate as one array.
+
+        :return: The angles, shape (2,) or (batch, 2).
+        :rtype: TensorLike
+        """
+        return SingleParticleTransitionMatrixOperation.stack_angles(self.data)
+
+    @property
+    def _directions(self) -> str:
+        """The axes of the inner and of the outer rotation, such as ``"XX"``.
+
+        :return: The two axes.
+        :rtype: str
+        """
+        return self.hyperparameters["directions"]
+
 
 class CompRxRx(CompRotation):
     r"""
@@ -242,13 +305,12 @@ class CompRxRx(CompRotation):
         U = M(R_X(\theta), R_X(\phi))
     """
 
-    def __init__(self, params, wires=None, **kwargs):
-        super().__init__(params, directions=["X", "X"], wires=wires, **kwargs)
+    def __init__(self, *params, wires=None, **kwargs):
+        kwargs.pop("directions", None)
+        super().__init__(*params, directions=["X", "X"], wires=wires, **kwargs)
 
     def to_sptm_operation(self) -> SingleParticleTransitionMatrixOperation:
-        return SptmCompRxRx(
-            self._given_params, wires=self.wires, **self.hyperparameters, **self.kwargs, clip_angles=False
-        )
+        return SptmCompRxRx(*self.data, wires=self.wires, clip_angles=False)
 
 
 class CompRyRy(CompRotation):
@@ -259,13 +321,12 @@ class CompRyRy(CompRotation):
         U = M(R_Y(\theta), R_Y(\phi))
     """
 
-    def __init__(self, params, wires=None, **kwargs):
-        super().__init__(params, directions=["Y", "Y"], wires=wires, **kwargs)
+    def __init__(self, *params, wires=None, **kwargs):
+        kwargs.pop("directions", None)
+        super().__init__(*params, directions=["Y", "Y"], wires=wires, **kwargs)
 
     def to_sptm_operation(self) -> SingleParticleTransitionMatrixOperation:
-        return SptmCompRyRy(
-            self._given_params, wires=self.wires, **self.hyperparameters, **self.kwargs, clip_angles=False
-        )
+        return SptmCompRyRy(*self.data, wires=self.wires, clip_angles=False)
 
 
 class CompRzRz(CompRotation):
@@ -276,10 +337,9 @@ class CompRzRz(CompRotation):
         U = M(R_Z(\theta), R_Z(\phi))
     """
 
-    def __init__(self, params, wires=None, **kwargs):
-        super().__init__(params, directions=["Z", "Z"], wires=wires, **kwargs)
+    def __init__(self, *params, wires=None, **kwargs):
+        kwargs.pop("directions", None)
+        super().__init__(*params, directions=["Z", "Z"], wires=wires, **kwargs)
 
     def to_sptm_operation(self) -> SingleParticleTransitionMatrixOperation:
-        return SptmCompRzRz(
-            self._given_params, wires=self.wires, **self.hyperparameters, **self.kwargs, clip_angles=False
-        )
+        return SptmCompRzRz(*self.data, wires=self.wires, clip_angles=False)

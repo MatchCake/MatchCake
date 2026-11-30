@@ -3,6 +3,7 @@ import warnings
 from typing import Any, Dict, List, Optional, Tuple, Union, cast
 
 import numpy as np
+import pennylane as qml
 import torch
 from numpy.exceptions import ComplexWarning
 
@@ -43,6 +44,9 @@ REAL_TO_COMPLEX_DTYPE = {real: complex_ for complex_, real in COMPLEX_TO_REAL_DT
 def _torch_dtype_of(tensor: Any) -> torch.dtype:
     if isinstance(tensor, torch.Tensor):
         return tensor.dtype
+    if is_traced_outside_torch(tensor):
+        # a value traced by another library, such as autograd, cannot be converted: only its dtype is read
+        return torch.as_tensor(np.zeros((), dtype=qml.math.get_dtype_name(tensor))).dtype
     return torch.as_tensor(np.asarray(tensor)).dtype
 
 
@@ -89,6 +93,22 @@ def infer_complex_dtype(tensor: Any, default: torch.dtype = torch.complex128) ->
 def torch_dtype_name(dtype: torch.dtype) -> str:
     """Return the bare name of a ``torch`` dtype, e.g. ``torch.float32 -> "float32"``."""
     return str(dtype).rsplit(".", 1)[-1]
+
+
+def is_traced_outside_torch(x: Any) -> bool:
+    """Return whether a value belongs to autograd, jax or tensorflow without being a numpy array.
+
+    Such a value, an autograd box for example, cannot be converted to a torch tensor without losing
+    what its library traces. A PennyLane numpy tensor is a numpy array, so it is not one of them.
+
+    :param x: The value to check.
+    :type x: Any
+    :return: True for a value that must stay in its own library.
+    :rtype: bool
+    """
+    if isinstance(x, (torch.Tensor, np.ndarray, numbers.Number)):
+        return False
+    return qml.math.get_interface(x) in ("autograd", "jax", "tensorflow")
 
 
 def to_tensor(

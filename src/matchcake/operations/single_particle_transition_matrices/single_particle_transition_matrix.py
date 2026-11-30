@@ -3,7 +3,7 @@ from typing import Any, Callable, Iterable, List, Literal, Optional, Sequence, T
 import numpy as np
 import pennylane as qml
 import torch
-from pennylane.exceptions import MatrixUndefinedError, PowUndefinedError
+from pennylane.exceptions import DecompositionUndefinedError, MatrixUndefinedError, PowUndefinedError
 from pennylane.math import expm
 from pennylane.operation import Operation, Operator, StatePrepBase
 from pennylane.ops.functions.equal import _equal_dispatch, _equal_operators
@@ -22,7 +22,9 @@ from ...utils.math import (
     fermionic_operator_matmul,
     orthonormalize,
 )
+from ...utils.operators import stack_tensors
 from ...utils.reversible_column_product import ReversibleColumnProduct
+from ...utils.torch_utils import is_traced_outside_torch
 
 
 class SingleParticleTransitionMatrixOperation(Operation):
@@ -54,7 +56,9 @@ class SingleParticleTransitionMatrixOperation(Operation):
     num_wires = None
     num_params = 1
     par_domain = "A"
-    grad_method = "A"
+    # The parameter of this class is its matrix, which the gradient transforms cannot shift. The gate
+    # classes whose parameters are angles define their own rule, see _init_from_params.
+    grad_method: Optional[str] = None
     grad_recipe = None
     generator = None
 
@@ -82,6 +86,10 @@ class SingleParticleTransitionMatrixOperation(Operation):
     DISJOINT_PRODUCT_CLASS: Any = None
     # True for a gate class whose matrix is a function of its parameters, see compute_sptm.
     HAS_BULK_FORMULA = False
+    # True for a gate built by _init_from_params, whose data are its angles and not its matrix.
+    _angles_are_data = False
+    _stored_params: Optional[TensorLike] = None
+    _cached_data: Optional[Tuple[TensorLike, ...]] = None
 
     @staticmethod
     def make_wires_continuous(wires: Wires):
@@ -238,6 +246,18 @@ class SingleParticleTransitionMatrixOperation(Operation):
         :rtype: TensorLike
         """
         raise NotImplementedError("This operation has no formula for its single-particle transition matrix.")
+
+    @staticmethod
+    def stack_angles(angles: Sequence[TensorLike]) -> TensorLike:
+        """Stack the angles of a gate, given one by one, into one array.
+
+        :param angles: The angles, each of shape () or (batch,). An angle without batch is broadcast
+            to the batch of the others.
+        :type angles: Sequence[TensorLike]
+        :return: The angles, shape (n_angles,) or (batch, n_angles).
+        :rtype: TensorLike
+        """
+        return stack_tensors(angles, axis=-1)
 
     @staticmethod
     def matrix_from_rows(rows: Sequence[Sequence[TensorLike]]) -> TensorLike:
@@ -904,22 +924,25 @@ class SingleParticleTransitionMatrixOperation(Operation):
         if self.cs_wires == cs_wires:
             return self
         matrix = self._matrix
+        if qml.math.ndim(matrix) not in (2, 3):
+            raise NotImplementedError("This method is not implemented yet.")
+        wire0_idx = cs_wires.index(self.cs_wires[0])
+        kwargs = self._hyperparameters.copy()
+        if is_traced_outside_torch(matrix):
+            padded_matrix = self._pad_without_writing(matrix, 2 * wire0_idx, 2 * len(cs_wires))
+            return SingleParticleTransitionMatrixOperation(padded_matrix, wires=cs_wires, **kwargs)
         if qml.math.ndim(matrix) == 2:
             padded_matrix = np.eye(2 * len(cs_wires))
-        elif qml.math.ndim(matrix) == 3:
+        else:
             padded_matrix = np.zeros((qml.math.shape(matrix)[0], 2 * len(cs_wires), 2 * len(cs_wires)))
             padded_matrix[:, ...] = np.eye(2 * len(cs_wires))
-        else:
-            raise NotImplementedError("This method is not implemented yet.")
         padded_matrix = utils.math.convert_and_cast_like(padded_matrix, matrix)
-        wire0_idx = cs_wires.index(self.cs_wires[0])
         slice_0 = slice(2 * wire0_idx, 2 * wire0_idx + matrix.shape[-2])
         slice_1 = slice(2 * wire0_idx, 2 * wire0_idx + matrix.shape[-1])
         try:
             padded_matrix[..., slice_0, slice_1] = matrix
         except Exception:
             padded_matrix[..., slice_0, slice_1] = utils.math.convert_and_cast_like(matrix, padded_matrix)
-        kwargs = self._hyperparameters.copy()
         return SingleParticleTransitionMatrixOperation(padded_matrix, wires=cs_wires, **kwargs)
 
     def __matmul__(self, other):
@@ -947,40 +970,114 @@ class SingleParticleTransitionMatrixOperation(Operation):
 
         :return: A single ``QubitUnitary``, queued when a recording is active.
         :rtype: List[Operator]
+        :raises DecompositionUndefinedError: If the matrix is traced by a library other than torch,
+            such as autograd, which cannot trace the logarithm the qubit unitary is computed with.
         """
+        if is_traced_outside_torch(self._matrix):
+            raise DecompositionUndefinedError(
+                f"The qubit unitary of {self.__class__.__name__} cannot be computed from a matrix traced "
+                f"outside torch. A gradient transform cannot differentiate a matrix parameter: use the "
+                f"default differentiation method of the device."
+            )
         return self.compute_decomposition(self._matrix, wires=self.wires)
 
-    def _init_from_params(self, params: TensorLike, wires: Optional[WiresLike] = None, **kwargs) -> None:
-        """Initialize a gate from its parameters, leaving its matrix to be computed when asked for.
+    def _init_from_params(
+        self,
+        params: Optional[TensorLike],
+        angles: Optional[Sequence[TensorLike]] = None,
+        wires: Optional[WiresLike] = None,
+        **kwargs,
+    ) -> None:
+        """Initialize a gate from its angles, leaving its matrix to be computed when asked for.
 
-        The parameters are the data of the operation, as for any PennyLane gate. The matrix is
-        ``compute_sptm(params)``.
+        The angles are the data of the operation, one scalar parameter each, as for any PennyLane
+        gate, so that the gradient transforms shift them one at a time. They are given either as one
+        array or one by one. The matrix is ``compute_sptm`` of the array of the angles.
 
-        :param params: The parameters of the gate, shape (n_params,) or (batch, n_params).
-        :type params: TensorLike
+        :param params: The angles as one array, shape (n_angles,) or (batch, n_angles), or None when
+            they are given one by one.
+        :type params: Optional[TensorLike]
+        :param angles: The angles one by one, each of shape () or (batch,), when ``params`` is None.
+        :type angles: Optional[Sequence[TensorLike]]
         :param wires: The wires the gate acts on.
         :type wires: Optional[WiresLike]
         :param kwargs: Hyperparameters of :class:`SingleParticleTransitionMatrixOperation`, and others
             that are kept in ``kwargs``.
-        :raises ValueError: If ``check_matrix`` is True and the matrix is not in SO(4).
+        :raises ValueError: If the number or the shape of the angles is not the one of the gate, or if
+            ``check_matrix`` is True and the matrix is not in SO(4).
         """
-        self._stored_matrix = None
-        self._params = params
-        self._wires = wires
-        Operation.__init__(self, params, wires=wires)
-        self._hyperparameters = {
+        n_angles = type(self).num_params
+        hyperparameters = {
             "clip_angles": kwargs.pop("clip_angles", self.DEFAULT_CLIP_ANGLES),
             "check_angles": kwargs.pop("check_angles", self.DEFAULT_CHECK_ANGLES),
             "check_matrix": kwargs.pop("check_matrix", self.DEFAULT_CHECK_MATRIX),
             "check_real": kwargs.pop("check_real", self.DEFAULT_CHECK_REAL),
         }
         kwargs.pop("normalize", None)
-        if "complex" in qml.math.get_dtype_name(params).lower():
+        data: Tuple[TensorLike, ...] = tuple(angles) if angles is not None else ()
+        if params is None:
+            if len(data) != n_angles:
+                raise ValueError(f"Invalid number of parameters: {len(data)}. Expected {n_angles}.")
+            for angle in data:
+                if qml.math.ndim(angle) > 1:
+                    raise ValueError(f"Invalid shape for the parameters: {qml.math.shape(angle)}")
+            has_allowed_angles = self.ALLOWED_ANGLES is not None or self.EQUAL_ALLOWED_ANGLES is not None
+            if has_allowed_angles and (hyperparameters["clip_angles"] or hyperparameters["check_angles"]):
+                # the allowed values depend on the angles of the gate together
+                params = self.stack_angles(data)
+        if params is not None:
+            params_shape = qml.math.shape(params)
+            if len(params_shape) == 0 or params_shape[-1] != n_angles:
+                n_given = params_shape[-1] if params_shape else 1
+                raise ValueError(f"Invalid number of parameters: {n_given}. Expected {n_angles}.")
+            if len(params_shape) > 2:
+                raise ValueError(f"Invalid shape for the parameters: {params_shape}")
+            if hyperparameters["check_angles"]:
+                self.check_angles(params)
+            if hyperparameters["clip_angles"]:
+                params = self.clip_angles(params)
+            data = tuple(params[..., index] for index in range(n_angles))
+        self._angles_are_data = True
+        self._stored_matrix = None
+        self._stored_params = params
+        self._wires = wires
+        Operation.__init__(self, *data, wires=wires)
+        self._cached_data = self.data
+        self._hyperparameters = hyperparameters
+        if any("complex" in qml.math.get_dtype_name(angle).lower() for angle in data):
             # complex parameters are refused or made real where the gate is built, as for a matrix
             self._matrix
         if self._hyperparameters["check_matrix"] and not self.check_is_in_so4():
             raise ValueError(f"Matrix is not in SO(4): {self._matrix}")
         self.kwargs = kwargs
+
+    def _pad_without_writing(self, matrix: TensorLike, start: int, size: int) -> TensorLike:
+        """Pad a matrix with the identity by concatenation, for the backends that cannot be written into.
+
+        :param matrix: The matrix, shape (2k, 2k) or (batch, 2k, 2k).
+        :type matrix: TensorLike
+        :param start: The first row and column of the matrix in the padded one.
+        :type start: int
+        :param size: The number of rows and columns of the padded matrix.
+        :type size: int
+        :return: The padded matrix, shape (size, size) or (batch, size, size).
+        :rtype: TensorLike
+        """
+        shape = qml.math.shape(matrix)
+        block_size = shape[-1]
+        sizes = (start, block_size, size - start - block_size)
+
+        def constant(row: int, column: int) -> TensorLike:
+            values = np.eye(sizes[row]) if row == column else np.zeros((sizes[row], sizes[column]))
+            return convert_and_cast_like(np.broadcast_to(values, (*shape[:-2], *values.shape)), matrix)
+
+        rows = [
+            qml.math.concatenate(
+                [matrix if row == column == 1 else constant(row, column) for column in range(3)], axis=-1
+            )
+            for row in range(3)
+        ]
+        return qml.math.concatenate(rows, axis=-2)
 
     def column_blocks(self, wires: Wires) -> List[Tuple[int, TensorLike]]:
         """Return the blocks of this operation with the first column each acts on in a larger matrix.
@@ -1140,7 +1237,29 @@ class SingleParticleTransitionMatrixOperation(Operation):
         return SingleParticleTransitionMatrixOperation(powered, wires=self.wires, **self._hyperparameters)
 
     @property
+    def _params(self) -> Optional[TensorLike]:
+        """The parameters of a gate with a formula for its matrix, as one array.
+
+        :return: The angles, shape (n_angles,) or (batch, n_angles), stacked from the data of the
+            operation when they were given one by one or replaced since. None for an operation
+            stored as a matrix.
+        :rtype: Optional[TensorLike]
+        """
+        if self._angles_are_data and (self._stored_params is None or self._cached_data is not self.data):
+            self._stored_params = self.stack_angles(self.data)
+            self._stored_matrix = None
+            self._cached_data = self.data
+        return self._stored_params
+
+    @_params.setter
+    def _params(self, value: Optional[TensorLike]) -> None:
+        self._stored_params = value
+
+    @property
     def _matrix(self) -> TensorLike:
+        if self._angles_are_data and self._cached_data is not self.data:
+            # the data were replaced: the matrix is the one of the new angles
+            self._stored_matrix = None
         if self._stored_matrix is None:
             check_real = self._hyperparameters.get("check_real", self.DEFAULT_CHECK_REAL)
             self._stored_matrix = self._enforce_real(self.compute_sptm(self._params), check_real)
@@ -1187,10 +1306,10 @@ class SingleParticleTransitionMatrixOperation(Operation):
 
     @property
     def batch_size(self):
-        if self._stored_matrix is None and self._params is not None:
-            # the batch of a gate that has not computed its matrix yet is that of its parameters
-            params_shape = qml.math.shape(self._params)
-            return params_shape[0] if len(params_shape) > 1 else None
+        if self._angles_are_data:
+            # the batch of a gate is that of its angles, its matrix may not be computed yet
+            batch_sizes = [shape[0] for shape in map(qml.math.shape, self.data) if len(shape) > 0]
+            return max(batch_sizes) if batch_sizes else None
         if qml.math.ndim(self._matrix) > 2:
             return self.shape[0]
         return None

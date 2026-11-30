@@ -1,4 +1,7 @@
+import warnings
+
 import numpy as np
+import pennylane as qml
 import pytest
 import torch
 
@@ -478,3 +481,50 @@ class TestMath:
             atol=ATOL_APPROX_COMPARISON,
             rtol=RTOL_APPROX_COMPARISON,
         )
+
+    @pytest.mark.parametrize("converter_name", ["convert_and_cast_like", "convert_like_and_cast_to"])
+    @pytest.mark.parametrize("target", [np.zeros((2, 2)), qml.numpy.zeros((2, 2))], ids=["numpy", "pennylane-numpy"])
+    def test_torch_tensor_is_converted_to_another_library_without_warning(self, converter_name, target):
+        source = torch.arange(4, dtype=torch.float64).reshape(2, 2)
+        with warnings.catch_warnings():
+            warnings.simplefilter("error")
+            out = getattr(utils.math, converter_name)(source, target)
+        assert type(out) is type(target)
+        np.testing.assert_allclose(np.asarray(out), source.numpy(), atol=ATOL_SCALAR_COMPARISON)
+
+    def test_conjugated_torch_tensor_is_converted_to_another_library(self):
+        source = torch.tensor([[1.0 + 2.0j, 3.0 - 1.0j]], dtype=torch.complex128)
+        out = utils.math.convert_like_and_cast_to(source.conj(), np.zeros(1))
+        np.testing.assert_allclose(out, source.numpy().conj(), atol=ATOL_SCALAR_COMPARISON)
+
+    def test_negated_view_of_a_torch_tensor_is_converted_to_another_library(self):
+        source = torch.tensor([[1.0 + 2.0j, 3.0 - 1.0j]], dtype=torch.complex128)
+        out = utils.math.convert_like_and_cast_to(source.conj().imag, np.zeros(1))
+        np.testing.assert_allclose(out, -source.numpy().imag, atol=ATOL_SCALAR_COMPARISON)
+
+    @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA is not available.")
+    def test_cuda_tensor_is_converted_to_another_library(self):  # pragma: no cover
+        source = torch.arange(4, dtype=torch.float64, device="cuda")
+        out = utils.math.convert_like_and_cast_to(source, np.zeros(1))
+        assert isinstance(out, np.ndarray)
+        np.testing.assert_allclose(out, source.cpu().numpy(), atol=ATOL_SCALAR_COMPARISON)
+
+    def test_torch_tensor_converted_to_torch_is_left_as_it_is(self):
+        source = torch.ones(2, dtype=torch.float64)
+        assert utils.math.convert_like_and_cast_to(source, torch.zeros(2)) is source
+
+    @pytest.mark.parametrize("converter_name", ["convert_and_cast_like", "convert_like_and_cast_to"])
+    @pytest.mark.parametrize("target", [np.zeros(2), qml.numpy.zeros(2)], ids=["numpy", "pennylane-numpy"])
+    def test_torch_tensor_with_a_gradient_is_not_detached_silently(self, converter_name, target):
+        source = torch.ones(2, dtype=torch.float64, requires_grad=True)
+        with warnings.catch_warnings():
+            warnings.simplefilter("error")
+            with pytest.raises(RuntimeError, match="requires grad"):
+                getattr(utils.math, converter_name)(source, target)
+
+    @pytest.mark.parametrize("converter_name", ["convert_and_cast_like", "convert_like_and_cast_to"])
+    def test_torch_tensor_converted_to_torch_keeps_its_gradient(self, converter_name):
+        source = torch.ones(2, dtype=torch.float64, requires_grad=True)
+        out = getattr(utils.math, converter_name)(source, torch.zeros(2, dtype=torch.float64))
+        assert isinstance(out, torch.Tensor)
+        assert out.requires_grad
