@@ -4,14 +4,15 @@ from typing import Optional
 import numpy as np
 import pennylane as qml
 import torch
-from pennylane.operation import StatePrepBase
 from pennylane.wires import Wires, WiresLike
 
 from ...typing import TensorLike
+from ...utils.covariance_matrix_toolbox import CovarianceMatrixToolbox
 from ...utils.torch_utils import infer_complex_dtype, infer_real_dtype, torch_dtype_name
+from .gaussian_state_prep_base import GaussianStatePrepBase
 
 
-class ProductState(StatePrepBase):
+class ProductState(GaussianStatePrepBase):
     r"""
     Prepare a product state from per-qubit amplitudes.
 
@@ -261,6 +262,39 @@ class ProductState(StatePrepBase):
         bits = self.basis_state_bits()
         return qml.BasisState(bits, wires=self.wires)
 
+    def to_wires(self, wires: WiresLike) -> "ProductState":
+        r"""
+        Return the same product state on ``wires``, in the order of ``wires``.
+
+        The amplitudes of each wire of this state are moved to the position of that wire in ``wires``,
+        and the wires of ``wires`` that this state does not act on start in :math:`|0\rangle`. A device
+        uses this to extend a state preparation on part of its wires, or in another wire order, to its
+        full register. Gradients flow through the amplitudes.
+
+        :param wires: The wires of the new state. They must contain every wire of this state.
+        :type wires: WiresLike
+        :return: This state if ``wires`` already matches its wires, otherwise a new
+            :class:`ProductState` on ``wires``.
+        :rtype: ProductState
+        :raises ValueError: If ``wires`` misses a wire of this state.
+        """
+        wires = Wires(wires)
+        if wires == self.wires:
+            return self
+        missing_wires = [wire for wire in self.wires if wire not in wires]
+        if missing_wires:
+            raise ValueError(f"The wires {wires.tolist()} do not contain the wires {missing_wires} of {self}.")
+        amplitudes = self.data[0]  # (..., n, 2)
+        zero_amplitude = qml.math.zeros_like(amplitudes[..., 0, :])
+        zero_amplitude = qml.math.stack(
+            [qml.math.ones_like(zero_amplitude[..., 0]), zero_amplitude[..., 1]],
+            axis=-1,
+        )
+        per_wire = [
+            amplitudes[..., self.wires.index(wire), :] if wire in self.wires else zero_amplitude for wire in wires
+        ]
+        return ProductState(qml.math.stack(per_wire, axis=-2), wires=wires, validate_norm=False)
+
     def state_vector(self, wire_order: Optional[WiresLike] = None) -> TensorLike:
         r"""
         Full :math:`2^n`-dim state vector obtained by tensoring per-qubit factors.
@@ -300,7 +334,7 @@ class ProductState(StatePrepBase):
             return qml.math.transpose(psi, full_perm)
         # Embed into a larger Hilbert space by padding extra wires with |0>.
         extra_wires = [w for w in wire_order if w not in self.wires]
-        zero = qml.math.asarray([1.0, 0.0], dtype=psi_flat.dtype)
+        zero = qml.math.cast_like(qml.math.convert_like(np.array([1.0, 0.0]), psi_flat), psi_flat)
         full = psi_flat
         for _ in extra_wires:
             full = qml.math.reshape(
@@ -342,6 +376,20 @@ class ProductState(StatePrepBase):
         beta = state[..., 1]
         bits = (np.abs(beta) > np.abs(alpha)).astype(int)  # (..., n)
         return bits
+
+    @cached_property
+    def displacement_vector(self) -> TensorLike:
+        r"""
+        Displacement vector :math:`d_\mu = \langle\Psi|\, c_\mu\, |\Psi\rangle` of the prepared state.
+
+        For a product state with per-qubit Bloch vectors :math:`(x_k, y_k, z_k)`,
+        :math:`d_{2k} = x_k \prod_{l<k} z_l` and :math:`d_{2k+1} = y_k \prod_{l<k} z_l`. It vanishes for a
+        computational-basis state.
+
+        :return: Real tensor of shape ``(2n,)``, or ``(B, 2n)`` for a batched state.
+        :rtype: TensorLike
+        """
+        return CovarianceMatrixToolbox.displacement_vector(self.data[0], self.wires)
 
     @cached_property
     def is_basis_state(self):

@@ -11,9 +11,10 @@ from pennylane.typing import TensorLike
 from pennylane.wires import Wires
 from scipy import sparse
 
-from . import constants, cuda, majorana, math, operators, torch_utils
+from . import constants, covariance_matrix_toolbox, cuda, majorana, math, operators, torch_utils
 from ._pfaffian import pfaffian, sector_pfaffian_features, signed_pfaffian
 from .constants import PAULI_I, PAULI_X, PAULI_Y, PAULI_Z
+from .covariance_matrix_toolbox import CovarianceMatrixToolbox
 from .jordan_wigner import JordanWigner
 from .logm import logm
 from .majorana import (
@@ -23,6 +24,14 @@ from .majorana import (
     get_majorana_pauli_string,
 )
 from .operators import recursive_2in_operator, recursive_kron
+from .pauli_decomposition import (
+    has_live_terms,
+    live_pauli_sentence,
+    live_pauli_terms,
+    pauli_word_product,
+    read_coefficient,
+    stacked_coefficients,
+)
 
 
 def binary_string_to_vector(binary_string: str, encoding: str = "ascii") -> np.ndarray:
@@ -100,7 +109,7 @@ def state_to_binary_string(state: Union[int, np.ndarray, sparse.sparray], n: Opt
         assert state < 2**n, f"Invalid state: {state}, must be smaller than 2^n = {2**n}."
         return np.binary_repr(state, width=n)
     arr: np.ndarray = np.asarray(state.toarray()) if isinstance(state, sparse.sparray) else state  # type: ignore[attr-defined]
-    n_states = np.prod(arr.shape)
+    n_states = int(np.prod(arr.shape))
     n = int(np.log2(n_states))
     assert n_states == 2**n, f"Invalid number of states: {n_states}, must be a power of 2."
     state_number = np.asarray(arr.reshape(-1, n_states).argmax(-1)).astype(int).item()

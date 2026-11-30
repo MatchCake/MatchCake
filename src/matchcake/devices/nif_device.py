@@ -1,7 +1,9 @@
+import warnings
 from collections import defaultdict
 from dataclasses import replace as _dataclass_replace
 from functools import partial
-from typing import Any, Iterable, List, Literal, Optional, Union
+from itertools import product
+from typing import Any, Dict, Iterable, List, Literal, Mapping, Optional, Sequence, Tuple, Union
 
 import numpy as np
 import pennylane as qml
@@ -11,40 +13,56 @@ from pennylane import BasisState
 from pennylane.devices.execution_config import ExecutionConfig
 from pennylane.devices.preprocess import decompose
 from pennylane.exceptions import DeviceError
-from pennylane.measurements import ExpectationMP, ProbabilityMP, SampleMP, Shots
+from pennylane.math import Interface
+from pennylane.measurements import (
+    DensityMatrixMP,
+    ExpectationMP,
+    ProbabilityMP,
+    PurityMP,
+    SampleMP,
+    Shots,
+    VnEntropyMP,
+)
 from pennylane.operation import Operation, StatePrepBase
+from pennylane.ops.op_math import Adjoint, Pow
 from pennylane.ops.qubit.observables import BasisStateProjector
 from pennylane.tape import QuantumScript
-from pennylane.transforms.core import CompilePipeline
+from pennylane.transforms.core import CompilePipeline, Transform
 from pennylane.wires import Wires
 
 from .. import utils
 from ..base.lookup_table import NonInteractingFermionicLookupTable
+from ..measurements.covariance_matrix import CovarianceMatrixMP
+from ..measurements.reduced_state import ReducedStateMP
 from ..observables.batch_hamiltonian import BatchHamiltonian
 from ..observables.batch_projector import BatchProjector
 from ..operations.matchgate_operation import MatchgateOperation
 from ..operations.single_particle_transition_matrices.single_particle_transition_matrix import (
     SingleParticleTransitionMatrixOperation,
 )
-from ..operations.state_preparation import ProductState, StatePrepFromGates
+from ..operations.state_preparation import (
+    GaussianStatePrep,
+    GaussianStatePrepBase,
+    ProductState,
+    StatePrepFromGates,
+)
 from ..typing import TensorLike
 from ..utils import (
     torch_utils,
 )
+from ..utils.covariance_matrix_toolbox import CovarianceMatrixToolbox
 from ..utils.math import (
     complex_dtype_name_like,
     convert_like_and_cast_to,
     fermionic_operator_matmul,
 )
 from .contraction_strategies import ContractionStrategy, get_contraction_strategy
+from .device_utils import UNSET
 from .expval_strategies.clifford_expval.clifford_expval_strategy import (
     CliffordExpvalStrategy,
 )
 from .expval_strategies.expval_from_probabilities import ExpvalFromProbabilitiesStrategy
 from .expval_strategies.m_pfaffian import MPfaffianExpvalStrategy
-from .expval_strategies.m_pfaffian._extended_covariance import (
-    displacement_vector as _displacement_vector,
-)
 from .expval_strategies.m_pfaffian._extended_covariance import (
     extended_covariance_matrix as _extended_covariance_matrix,
 )
@@ -52,6 +70,7 @@ from .expval_strategies.m_pfaffian._extended_covariance import (
     sptm_lift as _sptm_lift,
 )
 from .expval_strategies.terms_splitter import TermsSplitter
+from .nif_preprocessing import nif_split_non_commuting
 from .probability_strategies import (
     CliffordSumStrategy,
     ExplicitSumStrategy,
@@ -59,25 +78,69 @@ from .probability_strategies import (
     ProbabilityFuncDispatcher,
     ProductStateProbabilityStrategy,
 )
-from .sampling_strategies import SamplingStrategy, get_sampling_strategy
+from .sampling_strategies import ProductBasisSampling, SamplingStrategy, get_sampling_strategy
+from .sptm_circuit_records import SptmCircuitRecords
 from .star_state_finding_strategies import (
     StarStateFindingStrategy,
     get_star_state_finding_strategy,
 )
 
-_UNSET = object()  # sentinel distinguishing "shots not provided" from an explicit ``shots=None``
+
+def _is_traced(parameter: Any) -> bool:
+    """Return whether a gate parameter is being differentiated.
+
+    :param parameter: A gate parameter.
+    :type parameter: Any
+    :return: True for a torch tensor that requires a gradient while gradients are enabled, and for
+        a value traced by autograd, which is not a numpy array, unlike the PennyLane numpy tensors.
+    :rtype: bool
+    """
+    if isinstance(parameter, torch.Tensor):
+        return parameter.requires_grad and torch.is_grad_enabled()
+    return qml.math.get_interface(parameter) == "autograd" and not isinstance(parameter, np.ndarray)
+
+
+GRADIENT_TRANSFORM_NAMES = frozenset(
+    {
+        "parameter-shift",
+        "finite-diff",
+        "spsa",
+        "hadamard",
+        "reversed-hadamard",
+        "direct-hadamard",
+        "reversed-direct-hadamard",
+    }
+)
 
 
 @qml.transform
-def _nif_split_non_commuting(tape: QuantumScript):
-    """Pass BatchHamiltonian measurements through unchanged; otherwise delegate to split_non_commuting."""
-    if (
-        len(tape.measurements) == 1
-        and tape.measurements[0].obs is not None
-        and isinstance(tape.measurements[0].obs, BatchHamiltonian)
-    ):
-        return [tape], lambda results: results[0]
-    return qml.transforms.split_non_commuting(tape, grouping_strategy="wires")
+def _reject_autograd_tracing(tape: QuantumScript, device_name: str) -> Tuple[List[QuantumScript], Any]:
+    """Raise when autograd traces a parameter of the circuit, which the device cannot differentiate.
+
+    The device computes with torch. A value traced by autograd cannot be converted to torch, so a
+    circuit differentiated by ``qml.grad`` would otherwise fail later with a less clear error. For a
+    circuit with shots, only the gate parameters are checked: the coefficients of its observables
+    multiply expectation values that PennyLane computes term by term, outside the device, so
+    autograd differentiates them.
+
+    :param tape: The circuit to check.
+    :type tape: QuantumScript
+    :param device_name: The name of the device, for the error message.
+    :type device_name: str
+    :return: The circuit, unchanged, and the function returning its result.
+    :rtype: Tuple[List[QuantumScript], Any]
+    :raises DeviceError: If a parameter of the circuit is traced by autograd.
+    """
+    if tape.shots:
+        parameters = [parameter for operation in tape.operations for parameter in operation.data]
+    else:
+        parameters = tape.get_parameters(trainable_only=False)
+    if any(not isinstance(parameter, torch.Tensor) and _is_traced(parameter) for parameter in parameters):
+        raise DeviceError(
+            f"{device_name} cannot be differentiated through autograd. Use torch tensors as parameters "
+            f"and differentiate with torch (interface='torch')."
+        )
+    return [tape], lambda results: results[0]
 
 
 class NonInteractingFermionicDevice(qml.devices.Device):
@@ -88,7 +151,8 @@ class NonInteractingFermionicDevice(qml.devices.Device):
     The initial state of the device is the Z-zero state :math:`|0\rangle_{Z}^{\otimes N}` unless a state preparation
     operation is applied at the beginning of the circuit.
 
-    :param wires: The number of wires of the device
+    :param wires: The number of wires of the device, or its wire labels. Labels must be the consecutive
+        integers ``0, 1, ..., N - 1`` (see the note on wire labels below).
     :type wires: Union[int, Wires, List[int]]
     :param shots: The number of shots used by the device. Defaults to ``None`` (analytic mode).
     :type shots: Optional[int]
@@ -118,8 +182,13 @@ class NonInteractingFermionicDevice(qml.devices.Device):
         strategy name or instance, or ``None`` to disable contraction. Defaults to
         :attr:`DEFAULT_CONTRACTION_METHOD`.
     :type contraction_strategy: Optional[Union[str, ContractionStrategy]]
-    :keyword sampling_strategy: The strategy used to draw samples in finite-shot mode. Defaults to
-        :attr:`DEFAULT_SAMPLING_STRATEGY`.
+    :keyword sampling_strategy: The strategy used to draw samples in finite-shot mode, as a name or an
+        instance. Defaults to :attr:`DEFAULT_SAMPLING_STRATEGY`. A
+        :class:`~matchcake.devices.sampling_strategies.ProductBasisSampling` instance is also used for the
+        samples in other bases, so that e.g. ``ProductBasisSampling(device="cuda")`` samples every basis on
+        the GPU. The default
+        :class:`~matchcake.devices.sampling_strategies.ProductBasisSampling` needs a product state (or basis
+        state) input, and :attr:`FALLBACK_SAMPLING_STRATEGY` is used instead for other state preparations.
     :type sampling_strategy: Union[str, SamplingStrategy]
     :keyword star_state_finding_strategy: The strategy to find the star state. Defaults to
         :attr:`DEFAULT_STAR_STATE_FINDING_STRATEGY`.
@@ -133,6 +202,14 @@ class NonInteractingFermionicDevice(qml.devices.Device):
     :Note: Probabilities are routed by :attr:`prob_dispatcher`, a fixed ordered chain of strategies resolved by
         each strategy's ``can_execute``. There is no keyword to select a strategy; to pin one, replace
         :attr:`prob_dispatcher` on the constructed device.
+    :Note: With shots, observables that are not diagonal in the computational basis can be measured when
+        they are products of Pauli operators that use a single Pauli basis per wire, such as ``qml.X(0)``,
+        ``qml.X(0) @ qml.Y(1)`` or a Hamiltonian whose terms commute qubit-wise. The samples are then drawn
+        in that product basis by :class:`~matchcake.devices.sampling_strategies.ProductBasisSampling`,
+        which requires a product state (or basis state) input. See :meth:`generate_samples`.
+    :Note: Only the wire labels ``0, 1, ..., N - 1`` are supported, in this order. Custom labels such as
+        ``[10, 20, 30]`` or ``["a", "b", "c"]`` are not supported and raise an error at execution time.
+        Wires used in circuits and measurements (e.g. ``qml.sample(wires=[2, 0])``) must refer to these labels.
     :Note: This device is in development, and its API is subject to change.
     """
 
@@ -153,10 +230,12 @@ class NonInteractingFermionicDevice(qml.devices.Device):
         "StatePrep",
         "BasisState",
         ProductState.__name__,
+        GaussianStatePrep.__name__,
     }
 
-    DEFAULT_CONTRACTION_METHOD = "neighbours"
-    DEFAULT_SAMPLING_STRATEGY = "2QubitBy2QubitSampling"
+    DEFAULT_CONTRACTION_METHOD = "bulk"
+    DEFAULT_SAMPLING_STRATEGY = "ProductBasisSampling"
+    FALLBACK_SAMPLING_STRATEGY = "2QubitBy2QubitSampling"
     DEFAULT_STAR_STATE_FINDING_STRATEGY = "FromSampling"
 
     casting_priorities = [
@@ -184,6 +263,64 @@ class NonInteractingFermionicDevice(qml.devices.Device):
         states_sampled_base_ten = samples[..., None] & powers_of_two
         return (states_sampled_base_ten > 0).astype(dtype)[..., ::-1]
 
+    @staticmethod
+    def _has_sptm_interface(op: qml.operation.Operator) -> bool:
+        """Return True when an operator is an SPTM or knows how to produce one.
+
+        :param op: The operator to check.
+        :type op: qml.operation.Operator
+        :return: True if ``op`` is a :class:`MatchgateOperation`, a
+            :class:`SingleParticleTransitionMatrixOperation`, or exposes a ``to_sptm_operation``
+            method or a ``single_particle_transition_matrix`` attribute.
+        :rtype: bool
+        """
+        if isinstance(op, (MatchgateOperation, SingleParticleTransitionMatrixOperation)):
+            return True
+        return hasattr(op, "to_sptm_operation") or hasattr(op, "single_particle_transition_matrix")
+
+    @staticmethod
+    def _can_process_samples_directly(observable: qml.operation.Operator) -> bool:
+        """Return True when computational basis samples can be processed with the observable itself.
+
+        PennyLane maps samples to the eigenvalues of the observable assuming its diagonalizing
+        gates were applied, which this device never does. This is only correct when the
+        observable is diagonal and its eigenvalues are given in computational basis order:
+        Pauli words made only of ``Z`` and identity factors, or observables that need no
+        diagonalizing gates.
+
+        :param observable: The observable to check.
+        :type observable: qml.operation.Operator
+        :return: True if the samples can be processed with the observable itself.
+        :rtype: bool
+        """
+        pauli_rep = observable.pauli_rep
+        if pauli_rep is not None:
+            return all(set(pauli_word.values()) <= {"Z"} for pauli_word in pauli_rep)
+        if not observable.has_diagonalizing_gates:
+            return False
+        return len(observable.diagonalizing_gates()) == 0
+
+    @staticmethod
+    def _diagonal_matrix_eigvals(observable: qml.operation.Operator) -> Optional[np.ndarray]:
+        """Return the eigenvalues of an observable with a diagonal matrix, in computational basis order.
+
+        This covers diagonal observables such as a diagonal ``qml.Hermitian``, whose
+        ``eigvals`` are sorted and therefore not aligned with the computational basis states.
+
+        :param observable: The observable to inspect.
+        :type observable: qml.operation.Operator
+        :return: The diagonal of the matrix of the observable, shape (2^k,) for k wires, or None
+            if the observable has no matrix, is batched, or is not diagonal.
+        :rtype: Optional[np.ndarray]
+        """
+        if not observable.has_matrix or observable.batch_size is not None:
+            return None
+        matrix = qml.math.to_numpy(observable.matrix())
+        diagonal = np.diagonal(matrix)
+        if not np.allclose(matrix, np.diag(diagonal)):
+            return None
+        return np.real(diagonal)
+
     @classmethod
     def update_single_particle_transition_matrix(
         cls,
@@ -199,11 +336,11 @@ class NonInteractingFermionicDevice(qml.devices.Device):
         :return: The updated single particle transition matrix.
         """
         if isinstance(new_sptm, Operation):
-            new_sptm = new_sptm.matrix()
+            new_sptm = SingleParticleTransitionMatrixOperation.from_operation(new_sptm).sptm_matrix()
         if old_sptm is None:
             return new_sptm
         if isinstance(old_sptm, Operation):
-            old_sptm = old_sptm.matrix()
+            old_sptm = SingleParticleTransitionMatrixOperation.from_operation(old_sptm).sptm_matrix()
         old_interface = qml.math.get_interface(old_sptm)
         new_interface = qml.math.get_interface(new_sptm)
         old_priority = cls.casting_priorities.index(old_interface)
@@ -246,12 +383,24 @@ class NonInteractingFermionicDevice(qml.devices.Device):
         self._transition_matrix: Optional[TensorLike] = None
         self._lookup_table: Optional[NonInteractingFermionicLookupTable] = None
         self._global_sptm: Optional[SingleParticleTransitionMatrixOperation] = None
+        # The operations applied since the global matrix was last read.
+        self._records = SptmCircuitRecords()
+        self._continuous_wires_cache: Optional[Tuple[Wires, Wires, Dict[Any, int]]] = None
+        # Batch size shared by the operations applied so far, None while none of them is batched.
+        self._batch_size: Optional[int] = None
         self._batched = False
         self._samples: Optional[np.ndarray] = None
+        self._samples_bases: Dict[Any, np.ndarray] = {}
         self._current_shots: Optional[int] = None
 
         self.sampling_strategy: SamplingStrategy = get_sampling_strategy(
             kwargs.get("sampling_strategy", self.DEFAULT_SAMPLING_STRATEGY)
+        )
+        self.fallback_sampling_strategy: SamplingStrategy = get_sampling_strategy(self.FALLBACK_SAMPLING_STRATEGY)
+        self.product_basis_sampling_strategy: ProductBasisSampling = (
+            self.sampling_strategy
+            if isinstance(self.sampling_strategy, ProductBasisSampling)
+            else ProductBasisSampling()
         )
         self.prob_dispatcher: ProbabilityFuncDispatcher = ProbabilityFuncDispatcher(
             [
@@ -264,6 +413,8 @@ class NonInteractingFermionicDevice(qml.devices.Device):
         self.contraction_strategy: ContractionStrategy = get_contraction_strategy(
             kwargs.get("contraction_strategy", self.DEFAULT_CONTRACTION_METHOD)
         )
+        # every strategy multiplies in the precision of the device
+        self.contraction_strategy.dtype_name = self._r_dtype_name
         self.star_state_finding_strategy: StarStateFindingStrategy = get_star_state_finding_strategy(
             kwargs.get(
                 "star_state_finding_strategy",
@@ -282,6 +433,34 @@ class NonInteractingFermionicDevice(qml.devices.Device):
         self._state_prep_op: Optional[StatePrepBase] = None
         if self._wires is not None:
             self._setup_wire_dependent_state()
+
+    def __setstate__(self, state: Dict[str, Any]) -> None:
+        """Restore a device, including one saved before its operations were recorded lazily.
+
+        :param state: The attributes of the device.
+        :type state: Dict[str, Any]
+        """
+        self.__dict__.update(state)
+        pending_layers = self.__dict__.pop("_pending_layers", None)
+        self.__dict__.setdefault("_records", SptmCircuitRecords())
+        for layer in pending_layers or []:
+            # operations applied and not yet multiplied when the device was saved
+            self._records.add_blocks(layer)
+        self.__dict__.setdefault("_continuous_wires_cache", None)
+        self.__dict__.setdefault("_batch_size", None)
+
+    def __copy__(self) -> "NonInteractingFermionicDevice":
+        """Return a shallow copy whose gates do not write into the matrix of this device.
+
+        :return: The copy.
+        :rtype: NonInteractingFermionicDevice
+        """
+        self._materialize_global_sptm()
+        new_device = type(self).__new__(type(self))
+        new_device.__dict__.update(self.__dict__)
+        # each device records its own operations from here on, the stored matrix is never written into
+        new_device._records = SptmCircuitRecords()
+        return new_device
 
     def apply(
         self,
@@ -316,6 +495,10 @@ class NonInteractingFermionicDevice(qml.devices.Device):
         :param kwargs: Additional keyword arguments
         :return: None
         """
+        # A subclass that overrides apply_op is still called for every operation. The base one is
+        # skipped because it marks the matrix it returns as shared, which costs a copy per gate.
+        is_overridden = type(self).apply_op is not NonInteractingFermionicDevice.apply_op
+        apply_op = self.apply_op if is_overridden else self._apply_op
         if self._wires is None:
             ops = list(op_iterator)
             all_wires = Wires.all_wires([op.wires for op in ops if len(op.wires) > 0])
@@ -335,12 +518,13 @@ class NonInteractingFermionicDevice(qml.devices.Device):
             is_prep = self.apply_state_prep(op, index=i)
             if is_prep:
                 continue
+            self._check_operation_against_barriers(op)
             op = self.convert_op_to_supported(op)
             op_list = self.contraction_strategy.get_next_operations(op)
             for j, op_j in enumerate(op_list):
                 if op_j is None:
                     continue
-                self.apply_op(op_j)
+                apply_op(op_j)
                 self.apply_metadata["n_contracted_operations"] = (
                     self.apply_metadata.get("n_contracted_operations", 0) + 1
                 )
@@ -355,7 +539,7 @@ class NonInteractingFermionicDevice(qml.devices.Device):
         self.p_bar_set_total(self.apply_metadata["n_operations"])
         last_op = self.contraction_strategy.get_reminding()
         if last_op is not None:
-            self.apply_op(last_op)
+            apply_op(last_op)
             self.apply_metadata["n_contracted_operations"] = self.apply_metadata.get("n_contracted_operations", 0) + 1
         self.apply_metadata["percentage_contracted"] = (
             100
@@ -366,7 +550,7 @@ class NonInteractingFermionicDevice(qml.devices.Device):
         self.p_bar_set_n(self.apply_metadata["n_operations"])
         self.p_bar_set_postfix_str("Computing transition matrix")
         if kwargs.get("cache_global_sptm", False):
-            self.apply_metadata["global_sptm"] = torch_utils.to_numpy(self.global_sptm.matrix())
+            self.apply_metadata["global_sptm"] = torch_utils.to_numpy(self.global_sptm.sptm_matrix())
         self.p_bar_set_postfix_str(
             f"Global Sptm matrix computed. Compression: {self.apply_metadata.get('percentage_contracted', 0):.2f}%"
         )
@@ -381,7 +565,10 @@ class NonInteractingFermionicDevice(qml.devices.Device):
         :class:`SingleParticleTransitionMatrixOperation` (or a subclass of either), or if it
         already knows how to produce a single-particle transition matrix (it exposes a
         ``to_sptm_operation`` method or a ``single_particle_transition_matrix`` attribute), it is
-        returned unchanged and handled downstream by :meth:`apply_op`. Otherwise, the operation's
+        returned unchanged and handled downstream by :meth:`apply_op`. Nested lazy
+        :class:`~pennylane.ops.op_math.Adjoint` and integer :class:`~pennylane.ops.op_math.Pow`
+        wrappers around one of these are converted directly to the corresponding SPTM, without
+        decomposing. Otherwise, the operation's
         matrix is fed to the :class:`MatchgateOperation` constructor, which validates that it is a
         matchgate. If the matrix is a matchgate, the resulting :class:`MatchgateOperation` is
         returned; if not, a :class:`DeviceError` is raised.
@@ -392,10 +579,15 @@ class NonInteractingFermionicDevice(qml.devices.Device):
         :rtype: qml.operation.Operation
         :raises DeviceError: If ``op`` is neither a supported operation nor a matchgate.
         """
-        if isinstance(op, (MatchgateOperation, SingleParticleTransitionMatrixOperation)):
+        if self._has_sptm_interface(op):
             return op
-        if hasattr(op, "to_sptm_operation") or hasattr(op, "single_particle_transition_matrix"):
-            return op
+        base = op
+        while isinstance(base, Adjoint) or (
+            isinstance(base, Pow) and SingleParticleTransitionMatrixOperation._is_integer_exponent(base.z)
+        ):
+            base = base.base
+        if base is not op and self._has_sptm_interface(base):
+            return SingleParticleTransitionMatrixOperation.from_operation(op)
         try:
             return MatchgateOperation(op.matrix(), wires=op.wires)
         except Exception as error:
@@ -420,17 +612,151 @@ class NonInteractingFermionicDevice(qml.devices.Device):
         :return: The updated single-particle transition matrix, represented as an
             instance of ``SingleParticleTransitionMatrixOperation``.
         """
-        op_sptm = SingleParticleTransitionMatrixOperation.from_operation(op).pad(self.wires).matrix()
-        op_sptm = qml.math.cast(op_sptm, self._r_dtype_name)
-        self._batched = self._batched or (qml.math.ndim(op_sptm) > 2)
-        self.global_sptm = self.update_single_particle_transition_matrix(self._global_sptm, op_sptm)
+        self._apply_op(op)
         return self.global_sptm
 
-    def apply_state_prep(self, operation: qml.operation.Operation, **kwargs) -> bool:
+    def _apply_op(self, op: qml.operation.Operation) -> None:
+        """Record the single-particle transition matrix of an operation as the next factor of the global one.
+
+        The operation is only recorded here: a gate with a formula for its matrix by its class and
+        parameters, any other operation by its blocks. The product is computed when the global matrix
+        is read, see :meth:`_materialize_global_sptm`, so that all the operations applied in between
+        are differentiated together, and compiled together if the contraction strategy does so.
+
+        :param op: The operation to apply.
+        :type op: qml.operation.Operation
         """
+        sptm_op = SingleParticleTransitionMatrixOperation.from_operation(op)
+        wires = self._continuous_wires
+        if self._transition_matrix is not None or self._lookup_table is not None:
+            self.transition_matrix = None
+        params = sptm_op._params
+        # this runs once per gate, so the checks are kept to plain attribute reads
+        is_real_array = (isinstance(params, torch.Tensor) and not params.is_complex()) or (
+            type(params) is np.ndarray and not np.iscomplexobj(params)
+        )
+        if sptm_op.HAS_BULK_FORMULA and is_real_array and params is not None:
+            labels = sptm_op.wires.labels
+            if len(labels) == 2 and abs(labels[0] - labels[1]) == 1:
+                position = self._wire_positions.get(min(labels))
+                if position is None:
+                    # raises the error of a wire that is not on the device
+                    position = wires.index(min(labels))
+                start = 2 * position
+                batch_size = params.shape[0] if params.ndim > 1 else None
+                self._batched = self._batched or (batch_size is not None)
+                self._check_block(start, 4, batch_size, 2 * len(wires))
+                # Angles that carry no gradient are copied, since they may be written into before the
+                # product is computed. Angles that carry one are kept, to stay in the autograd graph.
+                if isinstance(params, torch.Tensor):
+                    if not params.requires_grad:
+                        params = params.clone()
+                else:
+                    params = params.copy()
+                self._records.add_gate(type(sptm_op), start, 4, params)
+                return
+        batch_size = sptm_op.batch_size
+        self._batched = self._batched or (batch_size is not None)
+        blocks = [(start, qml.math.cast(block, self._r_dtype_name)) for start, block in sptm_op.column_blocks(wires)]
+        for start, block in blocks:
+            shape = qml.math.shape(block)
+            self._check_block(start, shape[-1], shape[0] if len(shape) > 2 else None, 2 * len(wires))
+        if all(qml.math.get_interface(block) in ("numpy", "torch") for _, block in blocks):
+            if type(sptm_op) is SingleParticleTransitionMatrixOperation:
+                # a matrix given by the user may be written into before the product is computed
+                blocks = [
+                    (start, block.clone() if isinstance(block, torch.Tensor) else np.array(block))
+                    for start, block in blocks
+                ]
+            self._records.add_blocks(blocks)
+        else:
+            # other backends cannot be written by columns: the padded matrix is multiplied right away
+            self._materialize_global_sptm()
+            op_sptm = qml.math.cast(sptm_op.pad(self.wires).sptm_matrix(), self._r_dtype_name)
+            matrix = self.update_single_particle_transition_matrix(self._global_sptm, op_sptm)
+            self._global_sptm = SingleParticleTransitionMatrixOperation(matrix, wires=self.wires)
+
+    def _materialize_global_sptm(self) -> None:
+        """Multiply the global single-particle transition matrix by the operations applied since it was last read.
+
+        The contraction strategy is asked for a plan of the recorded operations, see
+        :meth:`~matchcake.devices.contraction_strategies.contraction_strategy.ContractionStrategy.build_plan`.
+        Without one they are multiplied one by one. The stored matrix is never written into: the
+        product is a new matrix, so a matrix read from the device keeps its values.
+        """
+        if len(self._records) == 0:
+            return
+        wires = self._continuous_wires
+        if self._global_sptm is None:
+            matrix = qml.math.cast(np.eye(2 * len(wires)), self._r_dtype_name)
+        else:
+            matrix = self._global_sptm.single_particle_transition_matrix
+        product = None
+        # the operations were applied with the gradient mode of their own time, whatever the mode of this read
+        with torch.enable_grad():
+            if qml.math.get_interface(matrix) in ("numpy", "torch"):
+                groups = self.contraction_strategy.build_plan(self._records, 2 * len(wires), self._r_dtype_name)
+                if groups is not None:
+                    product = SingleParticleTransitionMatrixOperation.multiply_groups(matrix, groups)
+                else:
+                    product = SingleParticleTransitionMatrixOperation.multiply_layers(
+                        matrix, self._records.block_layers(self._r_dtype_name)
+                    )
+        if product is None:
+            # the stored matrix is of another backend, which cannot be written by columns
+            product = matrix
+            for layer in self._records.block_layers(self._r_dtype_name):
+                for start, block in layer:
+                    block_wires = wires[start // 2 : (start + qml.math.shape(block)[-1]) // 2]
+                    padded = SingleParticleTransitionMatrixOperation(block, wires=block_wires).pad(wires)
+                    product = self.update_single_particle_transition_matrix(
+                        product, qml.math.cast(padded.sptm_matrix(), self._r_dtype_name)
+                    )
+        self._global_sptm = SingleParticleTransitionMatrixOperation(product, wires=self.wires)
+        self._records.clear()
+
+    def _check_block(self, start: int, block_size: int, batch_size: Optional[int], size: int) -> None:
+        """Raise for a block that the global single-particle transition matrix cannot be multiplied by.
+
+        The product is computed later, when the matrix is read, so an operation that cannot be
+        applied is refused here, where it is applied.
+
+        :param start: The first column the block acts on.
+        :type start: int
+        :param block_size: The number of columns the block acts on.
+        :type block_size: int
+        :param batch_size: The batch size of the block, None without batch.
+        :type batch_size: Optional[int]
+        :param size: The number of columns of the global matrix.
+        :type size: int
+        :raises ValueError: If the block does not fit in the matrix, or if its batch size is neither one
+            nor that of the operations applied before.
+        """
+        if start < 0 or start + block_size > size:
+            raise ValueError(
+                f"An operation acts on the columns {start} to {start + block_size} of a single-particle "
+                f"transition matrix of size {size}."
+            )
+        if batch_size is not None and batch_size != 1:
+            if self._batch_size not in (None, batch_size):
+                raise ValueError(
+                    f"An operation has a batch size of {batch_size}, but the operations applied before it "
+                    f"have a batch size of {self._batch_size}."
+                )
+            self._batch_size = batch_size
+
+    def apply_state_prep(self, operation: qml.operation.Operation, **kwargs) -> bool:
+        r"""
         Apply a state preparation operation to the device. Will set the internal state of the device
         only if the operation is a state preparation operation and then return True. Otherwise, it will
         return False.
+
+        A product state preparation (:class:`~pennylane.BasisState` or
+        :class:`~matchcake.operations.state_preparation.ProductState`) is extended to the device wires in
+        the device wire order, so it can act on part of the wires or list them in any order. The other
+        wires start in :math:`|0\rangle`. A
+        :class:`~matchcake.operations.state_preparation.GaussianStatePrep` can also act on part of the
+        wires, which it must list in the device wire order.
 
         :param operation: The operation to apply
         :type operation: qml.operation.Operation
@@ -447,7 +773,9 @@ class NonInteractingFermionicDevice(qml.devices.Device):
 
         is_applied = True
         if isinstance(operation, BasisState):
-            self._state_prep_op = ProductState.from_basis_state(operation)
+            operation = ProductState.from_basis_state(operation)
+        if isinstance(operation, GaussianStatePrepBase) and self._wires is not None:
+            self._state_prep_op = operation.to_wires(self.wires)
         elif isinstance(operation, StatePrepBase):
             self._state_prep_op = operation
         else:
@@ -539,14 +867,17 @@ class NonInteractingFermionicDevice(qml.devices.Device):
         cannot be computed using any of the defined strategies, an error is raised.
 
         :param observable: The observable for which the expectation value is to be
-            computed. It must be of a compatible type such as BasisStateProjector
-            or BatchProjector, or match the supported execution strategies.
+            computed. It must be of a compatible type such as BasisStateProjector,
+            BatchProjector or Hermitian (decomposed into Pauli words), or match the supported
+            execution strategies.
         :type observable: qml.operation.Operator
         :return: The computed expectation value of the given observable.
         :rtype: TensorLike
         :raises DeviceError: If the expectation value of the observable cannot
-            be computed on the current device due to compatibility issues.
+            be computed on the current device due to compatibility issues, or if the observable
+            breaks the rule of a gate barrier of the initial state.
         """
+        self._check_observable_against_barriers(observable)
         if isinstance(observable, BatchHamiltonian):
             return qml.math.stack(
                 [qml.math.real(c * self.exact_expval(op)) for c, op in zip(observable.coeffs, observable.ops)]
@@ -555,6 +886,8 @@ class NonInteractingFermionicDevice(qml.devices.Device):
             return self.get_state_probability(observable.parameters[0], observable.wires)
         if isinstance(observable, BatchProjector):
             return self.get_states_probability(observable.get_states(), observable.get_batch_wires())
+        if isinstance(observable, qml.Hermitian):
+            return self._hermitian_exact_expval(observable)
         if self.m_pfaffian_expval_strategy.can_execute(self.state_prep_op, observable):
             return self.m_pfaffian_expval_strategy(
                 self.state_prep_op,
@@ -564,7 +897,7 @@ class NonInteractingFermionicDevice(qml.devices.Device):
             )
         if self.clifford_expval_strategy.can_execute(self.state_prep_op, observable):  # pragma: no cover
             return self.clifford_expval_strategy(
-                self.state_prep_op, observable, global_sptm=self.global_sptm.matrix()
+                self.state_prep_op, observable, global_sptm=self.global_sptm.sptm_matrix()
             )  # pragma: no cover
         if self.expval_from_probabilities_strategy.can_execute(self.state_prep_op, observable):
             return self.expval_from_probabilities_strategy(self.state_prep_op, observable, prob_func=self.probability)
@@ -576,7 +909,7 @@ class NonInteractingFermionicDevice(qml.devices.Device):
                 self.state_prep_op,
                 observable,
                 extended_covariance_matrix=self.extended_covariance_matrix,
-                global_sptm=self.global_sptm.matrix(),
+                global_sptm=self.global_sptm.sptm_matrix(),
                 prob_func=self.probability,
                 pfaffian_chunk_size=self.pfaffian_chunk_size,
             )
@@ -602,9 +935,20 @@ class NonInteractingFermionicDevice(qml.devices.Device):
         :return: A single result for a single circuit, or a tuple of results for a batch.
         :rtype: Union[Any, tuple]
         """
+        interface = Interface.AUTO if execution_config is None else Interface(execution_config.interface)
+        batch = [circuits] if isinstance(circuits, QuantumScript) else list(circuits)
+        if interface != Interface.NUMPY and any(
+            circuit.shots and any(_is_traced(parameter) for parameter in circuit.get_parameters(trainable_only=False))
+            for circuit in batch
+        ):
+            warnings.warn(
+                "The results of a circuit with shots are computed from samples, so backpropagation through them "
+                "gives no gradient. Use an analytic circuit (shots=None) to differentiate it.",
+                UserWarning,
+            )
         if isinstance(circuits, QuantumScript):
-            return self._execute_circuit(circuits)
-        return tuple(self._execute_circuit(c) for c in circuits)
+            return self._execute_circuit(circuits, interface)
+        return tuple(self._execute_circuit(c, interface) for c in batch)
 
     def execute_generator(
         self,
@@ -612,7 +956,7 @@ class NonInteractingFermionicDevice(qml.devices.Device):
         observable: Optional[Any] = None,
         output_type: Optional[Literal["samples", "expval", "probs", "star_state", "*state"]] = None,
         *,
-        shots: Any = _UNSET,
+        shots: Any = UNSET,
         **kwargs,
     ) -> Optional[Any]:
         """
@@ -641,7 +985,7 @@ class NonInteractingFermionicDevice(qml.devices.Device):
         if kwargs.get("reset", False):
             self.reset()
         apply = kwargs.get("apply", "auto")
-        if apply == "auto" and self._global_sptm is None:
+        if apply == "auto" and self._global_sptm is None and len(self._records) == 0:
             apply = True
         elif apply == "auto":
             apply = False
@@ -654,7 +998,7 @@ class NonInteractingFermionicDevice(qml.devices.Device):
         observable: Optional[Any] = None,
         output_type: Optional[Literal["samples", "expval", "probs", "star_state", "*state"]] = None,
         *,
-        shots: Any = _UNSET,
+        shots: Any = UNSET,
         **kwargs,
     ) -> Optional[Any]:
         """
@@ -683,7 +1027,7 @@ class NonInteractingFermionicDevice(qml.devices.Device):
         """
         if output_type is None:
             return None
-        if shots is not _UNSET:
+        if shots is not UNSET:
             if shots != self._current_shots:
                 self._samples = None
             self._current_shots = shots
@@ -728,29 +1072,64 @@ class NonInteractingFermionicDevice(qml.devices.Device):
         """
         if self._active_shots is None:
             return self.exact_expval(observable)
-        mp = ExpectationMP(obs=observable)
-        return mp.process_samples(self._samples, wire_order=self.wires, shot_range=shot_range, bin_size=bin_size)
+        mp = self._build_sampled_measurement(ExpectationMP, observable)
+        return mp.process_samples(
+            self._samples_in_pennylane_layout(), wire_order=self.wires, shot_range=shot_range, bin_size=bin_size
+        )
 
-    def generate_samples(self) -> np.ndarray:
-        r"""Returns the computational basis samples generated for all wires.
+    def generate_samples(self, bases: Optional[Mapping[Any, Union[str, Sequence[float]]]] = None) -> np.ndarray:
+        r"""Generate samples for all wires, in the computational basis or in a product basis.
 
         Note that PennyLane uses the convention :math:`|q_0,q_1,\dots,q_{N-1}\rangle` where
         :math:`q_0` is the most significant bit.
 
-        .. warning::
+        Without ``bases``, or when every basis is ``"Z"``, the samples are drawn in the computational
+        basis by :attr:`sampling_strategy`, or by :attr:`fallback_sampling_strategy` when
+        :attr:`sampling_strategy` is a :class:`~matchcake.devices.sampling_strategies.ProductBasisSampling`
+        and the state preparation is not a Gaussian state. Otherwise, each wire listed in ``bases`` is measured in its
+        own basis and the samples are drawn by :attr:`product_basis_sampling_strategy`, which requires a
+        product state, basis state or Gaussian state input. Bit ``0`` then stands for the eigenvalue :math:`+1` of the
+        measured Pauli operator, or of :math:`\hat{n} \cdot \vec{\sigma}` for a Bloch vector
+        :math:`\hat{n}`, and bit ``1`` for :math:`-1`.
 
-            This method should be overwritten on devices that
-            generate their own computational basis samples, with the resulting
-            computational basis samples stored as ``self._samples``.
-
-        Returns:
-             array[complex]: array of samples in the shape ``(dev.shots, dev.num_wires)``
+        :param bases: The measurement basis of some wires, keyed by wire label. A basis is a Pauli
+            letter (``"X"``, ``"Y"`` or ``"Z"``) or a Bloch vector of length 3. Wires not listed are
+            measured in the computational basis. Defaults to None.
+        :type bases: Optional[Mapping[Any, Union[str, Sequence[float]]]]
+        :return: Samples of shape (shots, ..., num_wires), also stored in :attr:`samples`.
+        :rtype: np.ndarray
+        :raises DeviceError: If a non computational basis is requested and the state preparation is
+            not a product state, a basis state or a Gaussian state, or if such a basis is requested
+            on a wire that is on the right of a gate barrier of the initial state.
         """
-        self._samples = self.sampling_strategy.batch_generate_samples(
-            self,
-            partial(self.get_states_probability, show_progress=False),
-            show_progress=self.show_progress,
-        )
+        bloch_vectors = self._bases_to_bloch_vectors(bases or {})
+        rotated_bases = {
+            wire: bloch_vector
+            for wire, bloch_vector in zip(self.wires, bloch_vectors)
+            if not np.allclose(bloch_vector, ProductBasisSampling.PAULI_BLOCH_VECTORS["Z"])
+        }
+        self._check_sampling_bases_against_barriers(rotated_bases)
+        if not rotated_bases:
+            sampling_strategy = self.sampling_strategy
+            if isinstance(sampling_strategy, ProductBasisSampling) and not isinstance(
+                self.state_prep_op, GaussianStatePrepBase
+            ):
+                sampling_strategy = self.fallback_sampling_strategy
+            self._samples = sampling_strategy.batch_generate_samples(
+                self,
+                partial(self.get_states_probability, show_progress=False),
+                show_progress=self.show_progress,
+            )
+        else:
+            if not isinstance(self.state_prep_op, GaussianStatePrepBase):
+                raise DeviceError(
+                    f"Sampling in a basis other than the computational basis on {self.name} requires a product "
+                    f"state, basis state or Gaussian state preparation. Got {self.state_prep_op} instead."
+                )
+            self._samples = self.product_basis_sampling_strategy.batch_generate_samples(
+                self, bloch_vectors=bloch_vectors, show_progress=self.show_progress
+            )
+        self._samples_bases = rotated_bases
         assert self._samples is not None
         return self._samples
 
@@ -823,12 +1202,12 @@ class NonInteractingFermionicDevice(qml.devices.Device):
             all_wires=self.wires,
             lookup_table=self.lookup_table,
             transition_matrix=self.transition_matrix,
-            global_sptm=self.global_sptm.matrix(),
+            global_sptm=self.global_sptm.sptm_matrix(),
             majorana_getter=self.majorana_getter,
             show_progress=kwargs.pop("show_progress", self.show_progress),
             pfaffian_chunk_size=kwargs.pop("pfaffian_chunk_size", self.pfaffian_chunk_size),
         )
-        if isinstance(self.state_prep_op, ProductState):
+        if isinstance(self.state_prep_op, GaussianStatePrepBase):
             strategy_kwargs["covariance_matrix"] = self.covariance_matrix
 
         return self.prob_dispatcher(
@@ -894,8 +1273,9 @@ class NonInteractingFermionicDevice(qml.devices.Device):
     def preprocess_transforms(self, execution_config: Optional[ExecutionConfig] = None) -> CompilePipeline:
         """Return the compile pipeline for preprocessing circuits before execution.
 
-        The pipeline decomposes unsupported operations, splits circuits with non-commuting
-        observables (preserving BatchHamiltonian measurements), and expands broadcast dimensions.
+        The pipeline refuses circuits differentiated through autograd, decomposes unsupported
+        operations, splits circuits with non-commuting observables (preserving BatchHamiltonian
+        measurements), and expands broadcast dimensions.
 
         :param execution_config: Execution configuration options.
         :type execution_config: Optional[ExecutionConfig]
@@ -903,13 +1283,14 @@ class NonInteractingFermionicDevice(qml.devices.Device):
         :rtype: CompilePipeline
         """
         program = CompilePipeline()
+        program.add_transform(_reject_autograd_tracing, device_name=self.name)
         program.add_transform(
             decompose,
             stopping_condition=self._stopping_condition,
             name=self.name,
             strict=False,
         )
-        program.add_transform(_nif_split_non_commuting)
+        program.add_transform(nif_split_non_commuting, r_dtype=self.R_DTYPE)
         return program
 
     def probability(
@@ -936,7 +1317,174 @@ class NonInteractingFermionicDevice(qml.devices.Device):
         if self._active_shots is None:
             return self.analytic_probability(wires=wires)
         mp = ProbabilityMP(wires=Wires(wires))
-        return mp.process_samples(self._samples, wire_order=self.wires, shot_range=shot_range, bin_size=bin_size)
+        return mp.process_samples(
+            self._samples_in_pennylane_layout(), wire_order=self.wires, shot_range=shot_range, bin_size=bin_size
+        )
+
+    def partial_trace(
+        self,
+        wires: Union[Wires, List[int]],
+        *,
+        reduced_wires: Optional[Union[Wires, List[int]]] = None,
+        gate_barrier: bool = True,
+    ) -> GaussianStatePrep:
+        r"""
+        Trace out the given wires of the current state and return the state of the remaining ones.
+
+        See :meth:`reduced_state` for the semantics of the result. This method takes the wires to remove
+        instead of the wires to keep.
+
+        :param wires: Wires to trace out.
+        :type wires: Union[Wires, List[int]]
+        :param reduced_wires: Wire labels of the returned state preparation. Defaults to ``range(k)`` for
+            ``k`` remaining wires.
+        :type reduced_wires: Optional[Union[Wires, List[int]]]
+        :param gate_barrier: Whether the returned state preparation carries the gate barriers left by the
+            removed wires, see :meth:`reduced_state`.
+        :type gate_barrier: bool
+        :return: The state of the remaining wires as a state preparation.
+        :rtype: GaussianStatePrep
+        :raises ValueError: If a wire is not a wire of the device.
+        """
+        traced_wires = Wires(wires)
+        unknown_wires = [wire for wire in traced_wires if wire not in self.wires]
+        if unknown_wires:
+            raise ValueError(f"Wires {unknown_wires} are not wires of the device ({self.wires.tolist()}).")
+        kept_wires = [wire for wire in self.wires if wire not in traced_wires]
+        return self.reduced_state(kept_wires, reduced_wires=reduced_wires, gate_barrier=gate_barrier)
+
+    def reduced_covariance_matrix(self, wires: Union[Wires, List[int]], *, gate_barrier: bool = True) -> TensorLike:
+        r"""
+        Majorana covariance matrix of the current state on the given wires, the others being traced out.
+
+        The current state is the initial state evolved by the operations applied so far. Its reduced state
+        on a subset of wires is the fermionic Gaussian state, generally mixed, whose covariance matrix is
+        the principal submatrix of :attr:`covariance_matrix` on the Majorana indices of the kept wires.
+
+        The Majorana operators of the reduced state carry Jordan-Wigner strings that run through the kept
+        wires only. When the kept wires are a contiguous block listed in the device wire order, this is
+        the reduced state of the qubits. Otherwise, a Pauli word on the reduced state stands in the full
+        system for the same word with a :math:`Z` on every removed wire located between two of its
+        :math:`X` or :math:`Y` factors: the result is the reduced state of the fermionic modes, which is
+        not the reduced state of the qubits. A matrix cannot carry the gate barriers that make this safe,
+        so that case is refused here. :meth:`reduced_state` returns the reduced state with its barriers,
+        and ``gate_barrier=False`` returns the matrix of the fermionic reduced state with a warning.
+
+        This also holds for an initial state with a nonzero displacement vector, such as a product state
+        with superposed qubits: the products of two Majorana operators of a contiguous block are supported
+        on that block, so their expectation values do not involve the displacement. The covariance matrix
+        alone does not determine the reduced state then, see :meth:`reduced_state`.
+
+        :param wires: Wires to keep.
+        :type wires: Union[Wires, List[int]]
+        :param gate_barrier: Whether to refuse the kept wires that are not listed in the device wire order
+            or that have a removed wire or a gate barrier of the initial state between them.
+        :type gate_barrier: bool
+        :return: The reduced covariance matrix, shape (..., 2k, 2k) for k kept wires.
+        :rtype: TensorLike
+        :raises ValueError: If a wire is not a wire of the device, if no wire is kept, or if the kept wires
+            are not listed in the device wire order or have a removed wire or a gate barrier between them
+            while ``gate_barrier`` is ``True``.
+        """
+        wire_indices = self._reduced_wire_indices(wires, any_order=True)
+        if self._has_barrier_inside(wire_indices):
+            if gate_barrier:
+                raise ValueError(
+                    f"The kept wires (device positions {wire_indices}) are not a block of neighbouring wires "
+                    f"listed in the device wire order without gate barrier on {self.name}: a removed wire or "
+                    f"a gate barrier lies between them. The Jordan-Wigner strings of their Majorana operators then "
+                    f"run through removed wires, so the covariance matrix restricted to them describes the "
+                    f"reduced state of the fermionic modes, which differs from the reduced state of the qubits "
+                    f"and from what a qubit simulator returns. A matrix cannot carry the gate barriers that "
+                    f"make this safe: use reduced_state, partial_trace or matchcake.reduced_state to get the "
+                    f"reduced state with its barriers, or pass gate_barrier=False to get the covariance "
+                    f"matrix of the fermionic reduced state."
+                )
+            warnings.warn(CovarianceMatrixToolbox.FERMIONIC_REDUCTION_WARNING, UserWarning, stacklevel=2)
+        return CovarianceMatrixToolbox.reduce(self.covariance_matrix, wire_indices)
+
+    def reduced_state(
+        self,
+        wires: Union[Wires, List[int]],
+        *,
+        reduced_wires: Optional[Union[Wires, List[int]]] = None,
+        gate_barrier: bool = True,
+    ) -> GaussianStatePrep:
+        r"""
+        Keep the given wires of the current state, trace out the others, and return a state preparation.
+
+        The returned :class:`~matchcake.operations.state_preparation.GaussianStatePrep` holds the principal
+        submatrix of :attr:`covariance_matrix` on the kept wires and can be queued as the first operation
+        of another circuit, typically on a smaller device. Inside a QNode, the measurement
+        :func:`matchcake.reduced_state` returns the same state preparation.
+
+        Any set of wires can be kept. The Majorana operators of the kept wires still hold the
+        Jordan-Wigner strings of the removed wires, and the returned state remembers where with its
+        :attr:`~matchcake.operations.state_preparation.GaussianStatePrepBase.barriers`:
+
+        - a barrier before a kept wire when a removed wire lies between it and the previous kept wire;
+        - a barrier before the first kept wire when wires are removed before it and the state has a
+          nonzero displacement vector, such as a product state with superposed qubits;
+        - the barriers of the initial state of this device, moved to the kept wires.
+
+        The expectation value of a Pauli word in the returned state is the one of the reduced state of
+        the qubits when, for every barrier, the word has an even number of :math:`X` and :math:`Y` on the
+        wires on the right of the barrier. A matchgate on one side of a barrier keeps this parity. A
+        device started from the returned state therefore gives exact results for the gates on one side of
+        a barrier, for the probabilities and the samples in the computational basis and for the
+        observables that follow the rule, and it raises a :class:`~pennylane.exceptions.DeviceError` for
+        the other gates and observables.
+
+        When the state has a nonzero displacement vector, the returned state preparation holds the part
+        of :attr:`displacement_vector` on the kept wires. With a barrier before the first kept wire, the
+        observables with an odd number of :math:`X` and :math:`Y` are refused, and the covariance matrix
+        is returned alone.
+
+        With ``gate_barrier=False``, the returned state has no barrier, and a warning is raised when it
+        would have had one. It is then the reduced state of the fermionic modes: a Pauli word on it stands
+        for the same word with a :math:`Z` on every removed wire that its Jordan-Wigner strings cross, and
+        nothing checks the gates and the observables any more.
+
+        :param wires: Wires to keep, in the device wire order.
+        :type wires: Union[Wires, List[int]]
+        :param reduced_wires: Wire labels of the returned state preparation. Defaults to ``range(k)`` for
+            ``k`` kept wires.
+        :type reduced_wires: Optional[Union[Wires, List[int]]]
+        :param gate_barrier: Whether the returned state preparation carries its gate barriers. With
+            ``False``, the wires can be listed in any order.
+        :type gate_barrier: bool
+        :return: The reduced state as a state preparation.
+        :rtype: GaussianStatePrep
+        :raises ValueError: If a wire is not a wire of the device, if no wire is kept, or if the kept wires
+            are not listed in the device wire order while ``gate_barrier`` is ``True``.
+        """
+        wire_indices = self._reduced_wire_indices(wires, any_order=not gate_barrier)
+        reduced_covariance = CovarianceMatrixToolbox.reduce(self.covariance_matrix, wire_indices)
+        barriers: Tuple[int, ...] = ()
+        if gate_barrier:
+            barriers = self._reduced_barriers(wire_indices)
+        elif wire_indices != sorted(wire_indices) or self._reduced_barriers(wire_indices):
+            warnings.warn(CovarianceMatrixToolbox.FERMIONIC_REDUCTION_WARNING, UserWarning, stacklevel=2)
+        reduced_displacement = None
+        # With a barrier before the first kept wire, the odd observables are refused and the
+        # displacement vector of the kept wires, which holds the strings of the removed wires, is dropped.
+        is_displacement_dropped = self._has_displacement() and 0 in barriers
+        if self._has_displacement() and not is_displacement_dropped:
+            indices = CovarianceMatrixToolbox.majorana_indices(wire_indices)
+            reduced_displacement = self.displacement_vector[..., indices]  # type: ignore[index]
+        # The mark stays as long as a barrier does: the wires that remain without any barrier are on the
+        # left of every barrier, where nothing was dropped.
+        odd_part_dropped = bool(barriers) and (is_displacement_dropped or self._is_odd_part_dropped())
+        if reduced_wires is None:
+            reduced_wires = list(range(len(wire_indices)))
+        return GaussianStatePrep(
+            reduced_covariance,
+            wires=reduced_wires,
+            validate=False,
+            displacement_vector=reduced_displacement,
+            barriers=barriers,
+            odd_part_dropped=odd_part_dropped,
+        )
 
     def reset(self) -> None:
         """Reset the device state to its initial configuration.
@@ -944,12 +1492,15 @@ class NonInteractingFermionicDevice(qml.devices.Device):
         :return: None
         """
         self._global_sptm = None
+        self._records.clear()
+        self._batch_size = None
         self._batched = False
         self._transition_matrix = None
         self._lookup_table = None
         self._star_state = None
         self._star_probability = None
         self._samples = None
+        self._samples_bases = {}
         self.apply_metadata = defaultdict()
         self.contraction_strategy.reset()
         if self._wires is not None:
@@ -989,9 +1540,18 @@ class NonInteractingFermionicDevice(qml.devices.Device):
         :type circuit: Optional[QuantumScript]
         :return: The updated execution configuration.
         :rtype: ExecutionConfig
+        :raises DeviceError: If a gradient transform, such as parameter-shift or finite-diff, is
+            requested. The device differentiates by backpropagation only.
         """
         if config is None:
             config = ExecutionConfig()
+        gradient_method = config.gradient_method
+        if isinstance(gradient_method, Transform) or gradient_method in GRADIENT_TRANSFORM_NAMES:
+            name = gradient_method if isinstance(gradient_method, str) else gradient_method.__name__
+            raise DeviceError(
+                f"{self.name} does not support {name} gradients. It is differentiated by backpropagation "
+                f"only: use diff_method='backprop' (the default) on analytic circuits."
+            )
         if config.gradient_method in {"best", None}:
             config = _dataclass_replace(config, gradient_method="backprop")
         return config
@@ -1001,7 +1561,12 @@ class NonInteractingFermionicDevice(qml.devices.Device):
         execution_config: Optional[ExecutionConfig] = None,
         circuit: Optional[QuantumScript] = None,
     ) -> bool:
-        """Declare derivative support. Backpropagation is supported for analytic circuits.
+        """Declare derivative support. Backpropagation is the only supported method.
+
+        It is declared for circuits with shots too. PennyLane then gives the parameters to the
+        device as they are, so a circuit whose parameters are on a GPU is simulated on that GPU,
+        instead of falling back on parameter-shift, which converts the parameters to numpy arrays.
+        The results of a circuit with shots are computed from samples and carry no gradient.
 
         :param execution_config: The requested execution configuration.
         :type execution_config: Optional[ExecutionConfig]
@@ -1012,11 +1577,7 @@ class NonInteractingFermionicDevice(qml.devices.Device):
         """
         if execution_config is None:
             return True
-        if execution_config.gradient_method in {"backprop", "best"}:
-            if circuit is None:
-                return True
-            return not circuit.shots
-        return False
+        return execution_config.gradient_method in {"backprop", "best"}
 
     def update_p_bar(self, *args, **kwargs) -> None:
         """Update the progress bar by one step.
@@ -1071,6 +1632,199 @@ class NonInteractingFermionicDevice(qml.devices.Device):
             x = qml.math.real(x)
         return qml.math.cast(torch_utils.to_cpu(x, dtype=dtype), dtype=dtype)
 
+    def _bases_to_bloch_vectors(self, bases: Mapping[Any, Union[str, Sequence[float]]]) -> np.ndarray:
+        """Convert measurement bases keyed by wire into one Bloch vector per device wire.
+
+        :param bases: The measurement basis of some wires, as a Pauli letter or a Bloch vector.
+        :type bases: Mapping[Any, Union[str, Sequence[float]]]
+        :return: The Bloch vectors in device wire order, shape (num_wires, 3). Wires not listed
+            in ``bases`` get the computational basis.
+        :rtype: np.ndarray
+        :raises ValueError: If a wire is not on the device or a basis is not a Pauli letter or a
+            non-zero Bloch vector of length 3.
+        """
+        assert self.num_wires is not None
+        bloch_vectors = ProductBasisSampling.pauli_bloch_vectors(["Z"] * self.num_wires)
+        for wire, basis in bases.items():
+            if wire not in self.wires:
+                raise ValueError(f"The wire {wire} is not on the device, whose wires are {self.wires.tolist()}.")
+            if isinstance(basis, str):
+                bloch_vector = ProductBasisSampling.pauli_bloch_vectors([basis.upper()])[0]
+            else:
+                bloch_vector = np.asarray(qml.math.unwrap(basis), dtype=float)
+                norm = np.linalg.norm(bloch_vector) if bloch_vector.shape == (3,) else 0.0
+                if norm < 1e-12:
+                    raise ValueError(f"The basis of wire {wire} must be a non-zero Bloch vector of length 3.")
+                bloch_vector = bloch_vector / norm
+            bloch_vectors[self.wires.index(wire)] = bloch_vector
+        return bloch_vectors
+
+    def _build_sampled_measurement(
+        self,
+        measurement_type: type[Union[ExpectationMP, SampleMP]],
+        observable: Optional[qml.operation.Operator],
+    ) -> Union[ExpectationMP, SampleMP]:
+        """Build a measurement process that correctly processes the current samples.
+
+        The device does not rotate the samples into the eigenbasis of the observable. When the
+        samples were drawn in a product basis (see :meth:`generate_samples`), Pauli observables
+        that match that basis are first rewritten with ``Z`` on the rotated wires, by
+        :meth:`_observable_in_sampled_frame`. The observable must then be diagonal in the
+        computational basis. Diagonal observables whose eigenvalues are not in computational
+        basis order (e.g. a diagonal ``qml.Hermitian``) are measured through the diagonal of
+        their matrix.
+
+        :param measurement_type: The measurement process class to build.
+        :type measurement_type: type[Union[ExpectationMP, SampleMP]]
+        :param observable: The observable to estimate from samples, or None when there is none.
+        :type observable: Optional[qml.operation.Operator]
+        :return: The measurement process to call ``process_samples`` on.
+        :rtype: Union[ExpectationMP, SampleMP]
+        :raises DeviceError: If the observable is not diagonal in the basis of the samples.
+        """
+        if observable is not None:
+            observable = self._observable_in_sampled_frame(observable)
+        if observable is None or self._can_process_samples_directly(observable):
+            return measurement_type(obs=observable)
+        eigvals = self._diagonal_matrix_eigvals(observable)
+        if eigvals is not None:
+            return measurement_type(eigvals=eigvals, wires=observable.wires)
+        raise DeviceError(
+            f"The observable {observable} is not diagonal in the computational basis and cannot be "
+            f"estimated from shots on {self.name}. Use analytic mode (shots=None) or an observable "
+            f"diagonal in the computational basis."
+        )
+
+    def _hermitian_exact_expval(self, observable: qml.Hermitian) -> TensorLike:
+        """Compute the exact expectation value of a Hermitian observable.
+
+        A Hermitian matrix ``H`` on k wires decomposes as ``H = sum_P tr(P H) / 2^k P`` over the
+        4^k Pauli words ``P``, which the Pauli word strategies evaluate exactly. When the matrix
+        is not trainable, the words with a non-zero coefficient are evaluated together as a
+        single Pauli sum. The strategies do not propagate gradients through the coefficients of
+        a sum, so when the matrix is trainable each word is evaluated separately and weighted
+        here instead.
+
+        :param observable: The Hermitian observable.
+        :type observable: qml.Hermitian
+        :return: The expectation value of the observable, shape (...) for batched circuits.
+        :rtype: TensorLike
+        """
+        matrix = observable.matrix()
+        wires = observable.wires
+        dimension = 2 ** len(wires)
+        is_trainable = qml.math.requires_grad(matrix)
+        coeffs, pauli_words = [], []
+        for letters in product("IXYZ", repeat=len(wires)):
+            pauli_word = qml.pauli.PauliWord({wire: letter for wire, letter in zip(wires, letters) if letter != "I"})
+            word_matrix = qml.math.convert_like(pauli_word.to_mat(wire_order=wires), matrix)
+            coeff = qml.math.real(qml.math.trace(qml.math.dot(word_matrix, matrix))) / dimension
+            # The identity word is always kept so that the decomposition is never empty.
+            is_identity = len(pauli_word) == 0
+            if not is_identity and not is_trainable and qml.math.allclose(coeff, 0.0):
+                continue
+            coeffs.append(coeff)
+            pauli_words.append(pauli_word.operation(wire_order=wires))
+        if not is_trainable:
+            return qml.math.real(self.exact_expval(qml.Hamiltonian(coeffs, pauli_words)))
+        weighted_terms = []
+        for coeff, pauli_word in zip(coeffs, pauli_words):
+            word_expval = qml.math.real(self.exact_expval(pauli_word))  # (...)
+            weighted_terms.append(utils.math.convert_and_cast_like(coeff, word_expval) * word_expval)
+        # The sum broadcasts the unbatched identity term over the batch dimensions.
+        return sum(weighted_terms[1:], weighted_terms[0])
+
+    def _check_observable_against_barriers(self, observable: qml.operation.Operator) -> None:
+        r"""
+        Check that the expectation value of an observable is the one of the reduced state of the qubits.
+
+        With gate barriers on the initial state, a Pauli word is exact when, for every barrier, it has an
+        even number of :math:`X` and :math:`Y` on the wires on the right of the barrier. The observables
+        that are evaluated term by term (:class:`~matchcake.observables.BatchHamiltonian`,
+        :class:`pennylane.Hermitian`) are checked on their terms, and the projectors on computational-basis
+        states only hold :math:`Z` operators.
+
+        :param observable: The observable to check.
+        :type observable: qml.operation.Operator
+        :raises DeviceError: If a Pauli word of the observable breaks the rule of a barrier, or if the
+            observable has no Pauli representation to check.
+        """
+        barriers = self.barriers
+        if not barriers:
+            return
+        if isinstance(observable, (BatchHamiltonian, qml.Hermitian, BasisStateProjector, BatchProjector)):
+            return
+        pauli_rep = observable.pauli_rep
+        if pauli_rep is None:
+            raise DeviceError(
+                f"The observable {observable} has no Pauli representation, so {self.name} cannot check it "
+                f"against the gate barriers of the initial state (before the device positions "
+                f"{list(barriers)}). Use an observable made of Pauli words."
+            )
+        for pauli_word in pauli_rep:
+            transverse_positions = [
+                self.wires.index(wire) for wire, letter in pauli_word.items() if letter in ("X", "Y")
+            ]
+            for barrier in barriers:
+                if sum(position >= barrier for position in transverse_positions) % 2 == 1:
+                    raise DeviceError(
+                        f"The Pauli word {pauli_word} of the observable {observable} has an odd number of X "
+                        f"and Y on the right of the gate barrier before the device position {barrier} on "
+                        f"{self.name}. The initial state is a reduced state: wires were traced out at this "
+                        f"barrier, and the expectation value of this word in it is not the one of the "
+                        f"reduced state of the qubits."
+                    )
+
+    def _check_operation_against_barriers(self, operation: qml.operation.Operator) -> None:
+        r"""
+        Check that an operation does not act on both sides of a gate barrier of the initial state.
+
+        A matchgate on one side of a barrier keeps the parity of the number of Majorana operators on the
+        right of the barrier, on which the exactness of the results relies. A gate with wires on both
+        sides does not. A barrier before the first wire of the device has no wire on its left.
+
+        :param operation: The operation to check.
+        :type operation: qml.operation.Operator
+        :raises DeviceError: If the wires of the operation are on both sides of a barrier.
+        """
+        barriers = self.barriers
+        if not barriers or len(operation.wires) == 0:
+            return
+        positions = self.wires.indices(operation.wires)
+        first_position, last_position = min(positions), max(positions)
+        for barrier in barriers:
+            if first_position < barrier <= last_position:
+                raise DeviceError(
+                    f"The operation {operation} acts on both sides of the gate barrier before the device "
+                    f"position {barrier} on {self.name}. The initial state is a reduced state: wires were "
+                    f"traced out at this barrier, and a gate across it would not be the gate on the qubits "
+                    f"but the same gate with a Z on the removed wires."
+                )
+
+    def _check_sampling_bases_against_barriers(self, rotated_bases: Mapping[Any, Any]) -> None:
+        r"""
+        Check that the wires sampled in another basis than the computational one are on the left of
+        every gate barrier of the initial state.
+
+        The distribution of samples in the X or Y basis of a wire involves Pauli words with a single
+        :math:`X` or :math:`Y` on that wire, which are not exact on the right of a barrier.
+
+        :param rotated_bases: The wires that are not sampled in the computational basis, as keys.
+        :type rotated_bases: Mapping[Any, Any]
+        :raises DeviceError: If such a wire is on the right of a barrier.
+        """
+        barriers = self.barriers
+        if not barriers or not rotated_bases:
+            return
+        first_barrier = min(barriers)
+        blocked_wires = [wire for wire in rotated_bases if self.wires.index(wire) >= first_barrier]
+        if blocked_wires:
+            raise DeviceError(
+                f"The wires {blocked_wires} cannot be sampled in another basis than the computational one "
+                f"on {self.name}: they are on the right of the gate barrier before the device position "
+                f"{first_barrier}, left by wires that were traced out of the initial state."
+            )
+
     def _dot(self, a: TensorLike, b: TensorLike) -> TensorLike:
         r"""
         Compute the dot product of two arrays.
@@ -1084,11 +1838,15 @@ class NonInteractingFermionicDevice(qml.devices.Device):
         """
         return qml.math.einsum("...i,...i->...", self._asarray(a), self._asarray(b))
 
-    def _execute_circuit(self, circuit: QuantumScript) -> Any:
+    def _execute_circuit(self, circuit: QuantumScript, interface: Interface = Interface.AUTO) -> Any:
         """Execute a single preprocessed circuit and return its result.
 
         :param circuit: The circuit to execute.
         :type circuit: QuantumScript
+        :param interface: The interface of the execution. The results of a circuit with shots are
+            returned as torch tensors for the torch interface, and for the automatic interface when
+            the circuit has torch parameters.
+        :type interface: Interface
         :return: The measurement result(s) for the circuit.
         :rtype: Any
         """
@@ -1100,9 +1858,148 @@ class NonInteractingFermionicDevice(qml.devices.Device):
         self.reset()
         self.apply_generator(iter(circuit.operations))
         if self._current_shots is not None:
-            self._samples = self.generate_samples()
+            self._samples = self.generate_samples(self._measurement_bases(circuit.measurements))
         results = [self._process_measurement(m) for m in circuit.measurements]
+        if self._current_shots is not None:
+            torch_parameters = [
+                parameter
+                for parameter in circuit.get_parameters(trainable_only=False)
+                if isinstance(parameter, torch.Tensor)
+            ]
+            if interface == Interface.TORCH or (interface == Interface.AUTO and torch_parameters):
+                # the results go to an accelerator when a parameter is on one, as in the analytic path
+                torch_device = next(
+                    (parameter.device for parameter in torch_parameters if parameter.device.type != "cpu"),
+                    torch.device("cpu"),
+                )
+                results = [self._to_torch_results(result, torch_device) for result in results]
         return results[0] if len(results) == 1 else tuple(results)
+
+    def _to_torch_results(self, result: Any, torch_device: torch.device) -> Any:
+        """Convert the numpy arrays of a result computed from samples to torch tensors.
+
+        With backpropagation, PennyLane gives the results of the device to the user as they are,
+        so the device returns them in the interface of the execution.
+
+        :param result: The result of one measurement, possibly nested in tuples or lists.
+        :type result: Any
+        :param torch_device: The torch device of the tensors.
+        :type torch_device: torch.device
+        :return: The result, with its numpy arrays converted to torch tensors.
+        :rtype: Any
+        """
+        if isinstance(result, (tuple, list)):
+            return type(result)(self._to_torch_results(item, torch_device) for item in result)
+        if isinstance(result, (np.ndarray, np.generic)):
+            return torch.as_tensor(result, device=torch_device)
+        return result
+
+    def _measurement_bases(self, measurements: Sequence[qml.measurements.MeasurementProcess]) -> Dict[Any, str]:
+        """Find the Pauli basis in which each wire must be sampled for a set of measurements.
+
+        Pauli observables give the Pauli letter of each of their wires. Measurements without an
+        observable, and observables without a Pauli representation (such as a diagonal
+        ``qml.Hermitian``), need the computational basis on their wires.
+
+        :param measurements: The measurements of a circuit.
+        :type measurements: Sequence[qml.measurements.MeasurementProcess]
+        :return: The Pauli letter of the wires not sampled in the computational basis.
+        :rtype: Dict[Any, str]
+        :raises DeviceError: If a wire needs two different bases, i.e. the measurements do not
+            commute qubit-wise.
+        """
+        letters_by_wire: Dict[Any, set] = defaultdict(set)
+        for measurement in measurements:
+            observable = measurement.obs
+            pauli_rep = None if observable is None else observable.pauli_rep
+            if pauli_rep is None:
+                wires = measurement.wires if observable is None else observable.wires
+                for wire in wires or self.wires:
+                    letters_by_wire[wire].add("Z")
+                continue
+            for pauli_word in pauli_rep:
+                for wire, letter in pauli_word.items():
+                    letters_by_wire[wire].add(letter)
+        conflicts = {wire: sorted(letters) for wire, letters in letters_by_wire.items() if len(letters) > 1}
+        if conflicts:
+            raise DeviceError(
+                f"The measurements need several bases on the same wires ({conflicts}) and cannot be estimated "
+                f"from the same shots on {self.name}. Measure observables that commute qubit-wise."
+            )
+        return {wire: letters.pop() for wire, letters in letters_by_wire.items() if letters != {"Z"}}
+
+    def _has_displacement(self) -> bool:
+        r"""
+        Tell whether the current state has a nonzero displacement vector.
+
+        A matchgate circuit rotates the displacement vector by an orthogonal matrix, so the current state
+        has a displacement exactly when the initial state has one.
+
+        :return: ``True`` for an initial state with a nonzero displacement vector.
+        :rtype: bool
+        """
+        state_prep = self.state_prep_op
+        return isinstance(state_prep, GaussianStatePrepBase) and state_prep.is_displaced()
+
+    def _is_odd_part_dropped(self) -> bool:
+        r"""
+        Tell whether the current state stands for a state whose displacement vector was dropped.
+
+        :return: The mark of the initial state, see
+            :attr:`~matchcake.operations.state_preparation.GaussianStatePrepBase.odd_part_dropped`.
+        :rtype: bool
+        """
+        state_prep = self.state_prep_op
+        return isinstance(state_prep, GaussianStatePrepBase) and state_prep.odd_part_dropped
+
+    def _has_barrier_inside(self, wire_indices: Sequence[int]) -> bool:
+        r"""
+        Tell whether a removed wire or a gate barrier of the current state lies between the given wires.
+
+        :param wire_indices: Positions of the kept wires in the device wire order.
+        :type wire_indices: Sequence[int]
+        :return: ``True`` when the reduced state on these wires needs a barrier between two of its wires,
+            or when the wires are not listed in increasing order.
+        :rtype: bool
+        """
+        positions = [int(position) for position in wire_indices]
+        has_gap = not CovarianceMatrixToolbox.are_wires_contiguous(positions)
+        return has_gap or any(min(positions) < barrier <= max(positions) for barrier in self.barriers)
+
+    def _observable_in_sampled_frame(self, observable: qml.operation.Operator) -> qml.operation.Operator:
+        """Rewrite an observable for samples drawn in a product basis.
+
+        On the wires sampled in a rotated basis, the samples are the bits of the measured
+        Pauli operator. A Pauli observable that uses that Pauli on those wires is therefore
+        processed as the same observable with ``Z`` on them.
+
+        :param observable: The observable to rewrite.
+        :type observable: qml.operation.Operator
+        :return: The observable to process the samples with. It is unchanged when it does not
+            act on a rotated wire.
+        :rtype: qml.operation.Operator
+        :raises DeviceError: If the observable acts on a rotated wire with another operator than
+            the Pauli measured there.
+        """
+        if not any(wire in self._samples_bases for wire in observable.wires):
+            return observable
+        pauli_rep = observable.pauli_rep
+        error = DeviceError(
+            f"The observable {observable} does not match the bases in which the samples were drawn on {self.name}."
+        )
+        if pauli_rep is None:
+            raise error
+        sentence = qml.pauli.PauliSentence()
+        for pauli_word, coeff in pauli_rep.items():
+            diagonal_word = {}
+            for wire, letter in pauli_word.items():
+                letter_bloch_vector = ProductBasisSampling.PAULI_BLOCH_VECTORS[letter]
+                sampled_bloch_vector = self._samples_bases.get(wire, ProductBasisSampling.PAULI_BLOCH_VECTORS["Z"])
+                if not np.allclose(letter_bloch_vector, sampled_bloch_vector):
+                    raise error
+                diagonal_word[wire] = "Z"
+            sentence[qml.pauli.PauliWord(diagonal_word)] = coeff
+        return sentence.operation(wire_order=observable.wires)
 
     def _process_measurement(self, measurement: qml.measurements.MeasurementProcess) -> Any:
         """Dispatch a single measurement to the appropriate handler.
@@ -1118,10 +2015,163 @@ class NonInteractingFermionicDevice(qml.devices.Device):
         if isinstance(measurement, ProbabilityMP):
             return self.probability(wires=measurement.wires or self.wires)
         if isinstance(measurement, SampleMP):
+            samples = self._samples_in_pennylane_layout()  # (..., shots, num_wires)
             if measurement.obs is None:
-                return self._samples
-            return measurement.process_samples(self._samples, wire_order=self.wires)
+                if not measurement.wires:
+                    return samples
+                # samples: (..., shots, num_wires) -> (..., shots, len(measurement.wires))
+                return samples[..., self.wires.indices(measurement.wires)]
+            mp = self._build_sampled_measurement(SampleMP, measurement.obs)
+            return mp.process_samples(samples, wire_order=self.wires)
+        if isinstance(measurement, (CovarianceMatrixMP, ReducedStateMP, VnEntropyMP, PurityMP, DensityMatrixMP)):
+            return self._process_reduced_state_measurement(measurement)
         raise NotImplementedError(f"Measurement {type(measurement).__name__} is not supported by {self.name}.")
+
+    def _process_reduced_state_measurement(self, measurement: qml.measurements.MeasurementProcess) -> Any:
+        """Evaluate a measurement of the reduced state on the wires of the measurement.
+
+        The covariance matrix is computed by :meth:`reduced_covariance_matrix` and the state preparation
+        by :meth:`reduced_state`. The PennyLane measurements are quantities of the reduced state of the
+        qubits, which the covariance matrix gives on a contiguous block of wires without gate barrier.
+
+        :param measurement: A covariance matrix, reduced state, Von Neumann entropy, purity or density
+            matrix measurement.
+        :type measurement: qml.measurements.MeasurementProcess
+        :return: The measurement result.
+        :rtype: Any
+        :raises DeviceError: If the circuit is executed with shots, since these measurements are analytic,
+            or if an entropy, a purity or a density matrix is asked on wires with a gate barrier of the
+            initial state between two of them, or on wires that are not all on the left of every barrier
+            when a displacement vector was dropped.
+        :raises NotImplementedError: If an entropy, a purity or a density matrix is asked while the initial
+            state has a nonzero displacement vector, since the covariance matrix does not determine the
+            state.
+        """
+        if self._active_shots is not None:
+            raise DeviceError(
+                f"Measurement {type(measurement).__name__} is analytic and cannot be estimated from shots "
+                f"on {self.name}. Execute the circuit without shots."
+            )
+        wires = measurement.wires or self.wires
+        if isinstance(measurement, ReducedStateMP):
+            return self.reduced_state(
+                wires, reduced_wires=measurement.reduced_wires, gate_barrier=measurement.gate_barrier
+            )
+        if isinstance(measurement, CovarianceMatrixMP):
+            return self.reduced_covariance_matrix(wires, gate_barrier=measurement.gate_barrier)
+        wire_indices = self._reduced_wire_indices(wires, any_order=True)
+        # When a displacement vector was dropped, the wires on the right of a barrier may have lost their
+        # odd part, so every barrier that is not on the right of the measured wires is refused.
+        first_refused_position = 0 if self._is_odd_part_dropped() else min(wire_indices) + 1
+        crossed_barriers = [
+            barrier
+            for barrier in self.barriers
+            if barrier == 0 or first_refused_position <= barrier <= max(wire_indices)
+        ]
+        if crossed_barriers:
+            raise DeviceError(
+                f"Measurement {type(measurement).__name__} on the device positions {wire_indices} cannot be "
+                f"evaluated on {self.name}: the initial state {self.state_prep_op} has gate barriers before "
+                f"the positions {crossed_barriers}, left by wires that were traced out. The reduced state "
+                f"of the qubits is then not determined by the covariance matrix of these wires."
+            )
+        reduced_covariance = self.reduced_covariance_matrix(wires)
+        if self._has_displacement():
+            raise NotImplementedError(
+                f"Measurement {type(measurement).__name__} is only implemented for initial states without "
+                f"displacement: computational-basis states and GaussianStatePrep without a displacement "
+                f"vector. A state with a nonzero displacement vector, such as a product state with "
+                f"superposed qubits, is not determined by its covariance matrix. Got {self.state_prep_op} "
+                f"on {self.name}."
+            )
+        if isinstance(measurement, VnEntropyMP):
+            return CovarianceMatrixToolbox.von_neumann_entropy(reduced_covariance, base=measurement.log_base)
+        if isinstance(measurement, PurityMP):
+            return CovarianceMatrixToolbox.purity(reduced_covariance)
+        density_matrix = CovarianceMatrixToolbox.to_density_matrix(reduced_covariance)
+        return qml.math.cast(density_matrix, self._c_dtype_name)
+
+    def _reduced_barriers(self, wire_indices: Sequence[int]) -> Tuple[int, ...]:
+        r"""
+        Gate barriers of the reduced state on the given wire positions, in the order of the kept wires.
+
+        With the kept positions :math:`k_0 < k_1 < \dots`, the reduced state has:
+
+        - a barrier before the kept wire :math:`i \geq 1` when a removed wire lies between
+          :math:`k_{i-1}` and :math:`k_i`, since the Majorana operators of the wires :math:`k_j` with
+          :math:`j \geq i` hold the Jordan-Wigner string of that removed wire;
+        - every barrier :math:`p` of the current state, moved before the first kept wire at a position
+          :math:`\geq p`. It is dropped when no kept wire is on its right. When no kept wire is on its
+          left, it becomes a barrier before the first kept wire, which is only needed when it was one
+          already, when the state has a nonzero displacement vector, or when a displacement vector was
+          dropped earlier (:attr:`~matchcake.operations.state_preparation.GaussianStatePrepBase.odd_part_dropped`):
+          otherwise the Pauli words with an odd number of :math:`X` and :math:`Y` vanish in the reduced
+          state of the qubits as well;
+        - a barrier before the first kept wire when wires are removed before it and the state has a
+          nonzero displacement vector.
+
+        :param wire_indices: Positions of the kept wires in the device wire order, in increasing order.
+        :type wire_indices: Sequence[int]
+        :return: The sorted positions of the barriers of the reduced state.
+        :rtype: Tuple[int, ...]
+        """
+        positions = sorted(int(position) for position in wire_indices)
+        is_displaced = self._has_displacement()
+        has_odd_part = is_displaced or self._is_odd_part_dropped()
+        barriers = {index for index in range(1, len(positions)) if positions[index] - positions[index - 1] > 1}
+        for barrier in self.barriers:
+            n_kept_before = sum(position < barrier for position in positions)
+            if n_kept_before == len(positions):
+                continue
+            if n_kept_before > 0 or barrier == 0 or has_odd_part:
+                barriers.add(n_kept_before)
+        if positions[0] > 0 and is_displaced:
+            barriers.add(0)
+        return tuple(sorted(barriers))
+
+    def _reduced_wire_indices(self, wires: Union[Wires, List[int]], any_order: bool = False) -> List[int]:
+        r"""
+        Positions of the wires to keep in the device wire order, checked for a reduced state.
+
+        :param wires: Wires to keep.
+        :type wires: Union[Wires, List[int]]
+        :param any_order: Whether the kept wires can be listed in another order than the one of the device.
+        :type any_order: bool
+        :return: The positions of the kept wires, in the order they are given.
+        :rtype: List[int]
+        :raises ValueError: If a wire is not a wire of the device, if no wire is kept, if a wire is
+            repeated, or if the kept wires are not listed in the device wire order while ``any_order`` is
+            ``False``.
+        """
+        kept_wires = Wires(wires)
+        unknown_wires = [wire for wire in kept_wires if wire not in self.wires]
+        if unknown_wires:
+            raise ValueError(f"Wires {unknown_wires} are not wires of the device ({self.wires.tolist()}).")
+        wire_indices = [int(index) for index in self.wires.indices(kept_wires)]
+        CovarianceMatrixToolbox.validate_reduced_wire_indices(wire_indices, allow_gaps=True)
+        if not any_order and wire_indices != sorted(wire_indices):
+            raise ValueError(
+                f"The kept wires {kept_wires.tolist()} must be listed in the device wire order "
+                f"({self.wires.tolist()}). Reordering fermionic modes is not a relabeling of qubits, and a "
+                f"reduced state with gate barriers is only defined in the device wire order. Pass "
+                f"gate_barrier=False to get the reduced state of the fermionic modes in this order."
+            )
+        return wire_indices
+
+    def _samples_in_pennylane_layout(self) -> np.ndarray:
+        """Return the current samples with the axes in the order PennyLane expects.
+
+        The sampling strategies return samples of shape (shots, ..., num_wires), with the batch
+        axes of a batched circuit after the shots. PennyLane processes samples of shape
+        (..., shots, num_wires), with the batch axes first.
+
+        :return: The samples, shape (..., shots, num_wires).
+        :rtype: np.ndarray
+        :raises ValueError: If no samples have been generated.
+        """
+        if self._samples is None:
+            raise ValueError("No samples have been generated. The number of shots must be specified.")
+        return np.moveaxis(np.asarray(self._samples), 0, -2)
 
     def _stopping_condition(self, op: qml.operation.Operator) -> bool:
         """Return True when an operator is natively supported by this device.
@@ -1145,20 +2195,55 @@ class NonInteractingFermionicDevice(qml.devices.Device):
             return False
 
     @property
+    def barriers(self) -> Tuple[int, ...]:
+        r"""
+        Gate barriers of the current state, as positions in the device wire order.
+
+        They are the barriers of the initial state, see
+        :attr:`~matchcake.operations.state_preparation.GaussianStatePrepBase.barriers`. A barrier at
+        position :math:`p` sits just before the wire at position :math:`p`.
+
+        :return: The sorted positions of the barriers, empty for a state without barrier.
+        :rtype: Tuple[int, ...]
+        """
+        state_prep = self.state_prep_op
+        return state_prep.barriers if isinstance(state_prep, GaussianStatePrepBase) else ()
+
+    @property
     def covariance_matrix(self) -> TensorLike:
         """Majorana covariance matrix evolved under the current global SPTM.
 
         :return: The covariance matrix, shape (..., 2n, 2n).
         :rtype: TensorLike
         """
-        if not isinstance(self.state_prep_op, ProductState):
+        if not isinstance(self.state_prep_op, GaussianStatePrepBase):
             raise ValueError(
-                f"Covariance matrix can only be computed for product states. "
-                f"Got {type(self.state_prep_op)} instead of ProductState."
+                f"Covariance matrix can only be computed for product states and Gaussian states. "
+                f"Got {type(self.state_prep_op)} instead of a GaussianStatePrepBase."
             )
         cov0 = self.state_prep_op.covariance_matrix
-        sptm = self.global_sptm.matrix(self.wires)
+        sptm = self.global_sptm.sptm_matrix(self.wires)
         return qml.math.einsum("...ij,...ik,...kl->...jl", sptm, cov0, sptm)
+
+    @property
+    def displacement_vector(self) -> TensorLike:
+        r"""Majorana displacement vector :math:`d_\mu = \langle c_\mu \rangle` evolved under the current global SPTM.
+
+        It is :math:`R^\top d_0`, with :math:`d_0` the displacement vector of the initial state and
+        :math:`R` the global SPTM. It vanishes for a state with a definite fermion parity.
+
+        :return: The displacement vector, shape (..., 2n).
+        :rtype: TensorLike
+        """
+        if not isinstance(self.state_prep_op, GaussianStatePrepBase):
+            raise ValueError(
+                f"Displacement vector can only be computed for product states and Gaussian states. "
+                f"Got {type(self.state_prep_op)} instead of a GaussianStatePrepBase."
+            )
+        sptm = self.global_sptm.sptm_matrix(self.wires)
+        # The cast keeps the backend of the displacement vector, so gradients flow through it.
+        d0 = qml.math.cast(self.state_prep_op.displacement_vector, self._r_dtype_name)
+        return qml.math.einsum("...ij,...i->...j", sptm, d0)
 
     @property
     def extended_covariance_matrix(self) -> TensorLike:
@@ -1168,30 +2253,58 @@ class NonInteractingFermionicDevice(qml.devices.Device):
         column/row at position 2n (the parity index). Evolves the full
         extended state under the matchgate SPTM as tilde_Q^T tilde_Lambda_0 tilde_Q.
 
-        BasisState inputs are promoted to ProductState first (displacement is zero).
+        BasisState inputs are promoted to ProductState first (displacement is zero). A
+        :class:`~matchcake.operations.state_preparation.GaussianStatePrep` has no displacement unless it
+        was given a displacement vector.
 
-        See expval_from_mpf.md for the math.
+        See docs/expectation_values_theory.md for the math.
         """
         state_prep = self.state_prep_op
         if isinstance(state_prep, BasisState):
             state_prep = ProductState.from_basis_state(state_prep)
-        if not isinstance(state_prep, ProductState):
+        if not isinstance(state_prep, GaussianStatePrepBase):
             raise ValueError(
-                f"Extended covariance matrix requires a ProductState or BasisState. Got {type(state_prep)}."
+                f"Extended covariance matrix requires a ProductState, BasisState or GaussianStatePrep. "
+                f"Got {type(state_prep)}."
             )
         # Build tilde_Lambda_0 from the initial state. Cast to the device's configured
         # precision so r_dtype/c_dtype control the whole m-Pfaffian pipeline.
-        amplitudes = qml.math.cast(state_prep.data[0], self._c_dtype_name)  # (n, 2) complex
         cov0 = qml.math.cast(state_prep.covariance_matrix, self._r_dtype_name)  # (2n, 2n)
-        d0 = _displacement_vector(amplitudes, self.wires)  # (2n,)
+        d0 = state_prep.displacement_vector  # (2n,), cast to the precision of cov0 below
         ext_cov0 = _extended_covariance_matrix(cov0, d0)  # (2n+1, 2n+1)
 
         # Lift SPTM: \tilde{R} = R ⊕ 1
-        sptm = self.global_sptm.matrix(self.wires)  # (2n, 2n)
+        sptm = self.global_sptm.sptm_matrix(self.wires)  # (2n, 2n)
         lifted_sptm = _sptm_lift(sptm)  # (2n+1, 2n+1)
 
         # Evolve: tilde_Lambda(t) = tilde_Q^T tilde_Lambda_0 tilde_Q
         return qml.math.einsum("...ij,...ik,...kl->...jl", lifted_sptm, ext_cov0, lifted_sptm)
+
+    @property
+    def _continuous_wires(self) -> Wires:
+        """The wires of the global single-particle transition matrix: the continuous span of the device wires.
+
+        :return: The wires, computed once for the wires of the device.
+        :rtype: Wires
+        """
+        cached = self._continuous_wires_cache
+        if cached is None or cached[0] is not self.wires:
+            continuous_wires = SingleParticleTransitionMatrixOperation.make_wires_continuous(Wires(self.wires))
+            positions = {label: position for position, label in enumerate(continuous_wires.labels)}
+            cached = (self.wires, continuous_wires, positions)
+            self._continuous_wires_cache = cached
+        return cached[1]
+
+    @property
+    def _wire_positions(self) -> Dict[Any, int]:
+        """The position of each wire label in :attr:`_continuous_wires`.
+
+        :return: The positions by label.
+        :rtype: Dict[Any, int]
+        """
+        self._continuous_wires
+        assert self._continuous_wires_cache is not None
+        return self._continuous_wires_cache[2]
 
     @property
     def global_sptm(self) -> SingleParticleTransitionMatrixOperation:
@@ -1200,6 +2313,7 @@ class NonInteractingFermionicDevice(qml.devices.Device):
         :return: The global SPTM wrapped as a SingleParticleTransitionMatrixOperation.
         :rtype: SingleParticleTransitionMatrixOperation
         """
+        self._materialize_global_sptm()
         if self._global_sptm is None:
             assert self.num_wires is not None
             matrix = qml.math.cast(np.eye(2 * self.num_wires)[None, ...], self._r_dtype_name)
@@ -1214,7 +2328,8 @@ class NonInteractingFermionicDevice(qml.devices.Device):
             value = SingleParticleTransitionMatrixOperation.from_operation(value)
         if not isinstance(value, SingleParticleTransitionMatrixOperation):
             value = SingleParticleTransitionMatrixOperation(value, wires=self.wires)
-        matrix = qml.math.cast(value.matrix(), self._r_dtype_name)
+        matrix = qml.math.cast(value.sptm_matrix(), self._r_dtype_name)
+        self._records.clear()
         self._global_sptm = SingleParticleTransitionMatrixOperation(matrix, wires=value.wires, **value._hyperparameters)
         self.transition_matrix = None
 
@@ -1242,7 +2357,7 @@ class NonInteractingFermionicDevice(qml.devices.Device):
 
     @property
     def samples(self) -> Optional[TensorLike]:
-        """The computational basis samples from the last execution.
+        """The samples from the last execution, in the bases given to :meth:`generate_samples`.
 
         :return: Sample array of shape (shots, num_wires), or None.
         :rtype: Optional[TensorLike]
@@ -1311,13 +2426,15 @@ class NonInteractingFermionicDevice(qml.devices.Device):
         :rtype: Optional[TensorLike]
         """
         if self._transition_matrix is None and self.global_sptm is not None:
-            self._transition_matrix = utils.make_transition_matrix_from_action_matrix(self.global_sptm.matrix())
+            self._transition_matrix = utils.make_transition_matrix_from_action_matrix(self.global_sptm.sptm_matrix())
         return self._transition_matrix
 
     @transition_matrix.setter
     def transition_matrix(self, value: Optional[TensorLike]) -> None:
+        if value is not None:
+            self._materialize_global_sptm()
         if self._global_sptm is not None and value is not None:
-            global_sptm_matrix = self._global_sptm.matrix()
+            global_sptm_matrix = self._global_sptm.sptm_matrix()
             value = convert_like_and_cast_to(
                 value, global_sptm_matrix, dtype=complex_dtype_name_like(global_sptm_matrix)
             )

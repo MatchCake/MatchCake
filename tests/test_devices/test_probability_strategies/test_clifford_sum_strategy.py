@@ -17,15 +17,18 @@ class TestCliffordSumStrategy:
         return CliffordSumStrategy()
 
     @pytest.mark.parametrize(
-        "num_wires, seed",
-        [(num_wires, seed) for num_wires, seeds in [(2, range(3)), (3, range(1))] for seed in seeds],
+        "num_wires, num_measured_wires, seed",
+        # the strategy evaluates (2 * num_wires) ** (2 * num_measured_wires) Clifford expectation values,
+        # so the three-wire circuits are measured on part of their wires to keep the test fast
+        [(2, 2, seed) for seed in range(3)] + [(3, 1, 0), (3, 2, 0)],
     )
-    def test_sptm_unitary_probabilities(self, strategy, num_wires, seed):
+    def test_sptm_unitary_probabilities(self, strategy, num_wires, num_measured_wires, seed):
         rn_gen = np.random.RandomState(seed=seed)
 
         system_state = rn_gen.choice([0, 1], size=num_wires)
-        target_state = rn_gen.choice([0, 1], size=num_wires)
+        target_state = rn_gen.choice([0, 1], size=num_measured_wires)
         wires = np.arange(len(system_state))
+        measured_wires = wires[:num_measured_wires]
         state_prep_op = qml.BasisState(system_state, wires)
         global_sptm = SingleParticleTransitionMatrixOperation.random(wires=wires, seed=seed)
 
@@ -33,16 +36,16 @@ class TestCliffordSumStrategy:
         def ground_truth_circuit():
             state_prep_op.queue()
             global_sptm.to_qubit_operation()
-            return qml.expval(BasisStateProjector(target_state, wires=wires))
+            return qml.expval(BasisStateProjector(target_state, wires=measured_wires))
 
         nif_probs = strategy(
             system_state=system_state,
             state_prep_op=state_prep_op,
             target_binary_states=target_state,
-            wires=wires,
+            wires=measured_wires,
             all_wires=wires,
-            global_sptm=global_sptm.matrix(),
-            transition_matrix=utils.make_transition_matrix_from_action_matrix(global_sptm.matrix()),
+            global_sptm=global_sptm.sptm_matrix(),
+            transition_matrix=utils.make_transition_matrix_from_action_matrix(global_sptm.sptm_matrix()),
         )
 
         qubit_probs = ground_truth_circuit()
@@ -57,7 +60,7 @@ class TestCliffordSumStrategy:
         num_wires = 2
         wires = np.arange(num_wires)
         global_sptm = SingleParticleTransitionMatrixOperation.random(wires=wires, seed=42)
-        transition_matrix = utils.make_transition_matrix_from_action_matrix(global_sptm.matrix())
+        transition_matrix = utils.make_transition_matrix_from_action_matrix(global_sptm.sptm_matrix())
         state_prep_op = qml.BasisState(np.zeros(num_wires, dtype=int), wires)
         result = strategy(
             state_prep_op=state_prep_op,
@@ -72,7 +75,7 @@ class TestCliffordSumStrategy:
         num_wires = 2
         wires = np.arange(num_wires)
         global_sptm = SingleParticleTransitionMatrixOperation.random(wires=wires, seed=42)
-        transition_matrix = utils.make_transition_matrix_from_action_matrix(global_sptm.matrix())
+        transition_matrix = utils.make_transition_matrix_from_action_matrix(global_sptm.sptm_matrix())
         state_prep_op = qml.BasisState(np.zeros(num_wires, dtype=int), wires)
         result = strategy._compute_single(
             state_prep_op=state_prep_op,
