@@ -2401,7 +2401,7 @@ class NonInteractingFermionicDevice(qml.devices.Device):
                 f"Got {type(self.state_prep_op)} instead of a GaussianStatePrepBase."
             )
         cov0 = self.state_prep_op.covariance_matrix
-        sptm = self.global_sptm.sptm_matrix(self.wires)
+        sptm = torch_utils.to_torch_next_to(self.global_sptm.sptm_matrix(self.wires), cov0)
         return qml.math.einsum("...ij,...ik,...kl->...jl", sptm, cov0, sptm)
 
     @property
@@ -2419,9 +2419,9 @@ class NonInteractingFermionicDevice(qml.devices.Device):
                 f"Displacement vector can only be computed for product states and Gaussian states. "
                 f"Got {type(self.state_prep_op)} instead of a GaussianStatePrepBase."
             )
-        sptm = self.global_sptm.sptm_matrix(self.wires)
         # The cast keeps the backend of the displacement vector, so gradients flow through it.
         d0 = qml.math.cast(self.state_prep_op.displacement_vector, self._r_dtype_name)
+        sptm = torch_utils.to_torch_next_to(self.global_sptm.sptm_matrix(self.wires), d0)
         return qml.math.einsum("...ij,...i->...j", sptm, d0)
 
     @property
@@ -2455,6 +2455,7 @@ class NonInteractingFermionicDevice(qml.devices.Device):
         # Lift SPTM: \tilde{R} = R ⊕ 1
         sptm = self.global_sptm.sptm_matrix(self.wires)  # (2n, 2n)
         lifted_sptm = _sptm_lift(sptm)  # (2n+1, 2n+1)
+        lifted_sptm = torch_utils.to_torch_next_to(lifted_sptm, ext_cov0)
 
         # Evolve: tilde_Lambda(t) = tilde_Q^T tilde_Lambda_0 tilde_Q
         return qml.math.einsum("...ij,...ik,...kl->...jl", lifted_sptm, ext_cov0, lifted_sptm)

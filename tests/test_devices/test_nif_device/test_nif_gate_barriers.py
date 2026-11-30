@@ -839,7 +839,8 @@ class TestNonInteractingFermionicDeviceGateBarriers:
         fresh_wires = device.reduced_state([0, 1])
         assert fresh_wires.barriers == ()
         assert not fresh_wires.odd_part_dropped
-        unprotected = device.reduced_state([2, 3], gate_barrier=False)
+        with pytest.warns(UserWarning, match="without gate barriers"):
+            unprotected = device.reduced_state([2, 3], gate_barrier=False)
         assert not unprotected.odd_part_dropped
 
     def test_inherited_barrier_of_a_displaced_state_becomes_a_leading_barrier(self):

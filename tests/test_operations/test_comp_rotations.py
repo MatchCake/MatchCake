@@ -1,3 +1,4 @@
+import warnings
 from typing import Any
 
 import numpy as np
@@ -249,7 +250,9 @@ class TestCompRotations:
         def torch_loss(angles: torch.Tensor) -> torch.Tensor:
             return (torch.real(ROTATIONS[directions](angles, wires=[0, 1]).matrix()) * torch.from_numpy(weights)).sum()
 
-        gradient = qml.grad(loss)(qml.numpy.array(ANGLES, requires_grad=True))
+        with warnings.catch_warnings():
+            warnings.simplefilter("error")
+            gradient = qml.grad(loss)(qml.numpy.array(ANGLES, requires_grad=True))
         torch_angles = torch.from_numpy(ANGLES.copy()).requires_grad_()
         (expected,) = torch.autograd.grad(torch_loss(torch_angles), torch_angles)
 

@@ -71,6 +71,10 @@ filterwarnings = [
     # Third-party warnings we cannot fix in this codebase:
     # autograd's tracer still calls ``__array_wrap__`` the old way under NumPy 2.0.
     "ignore:.*__array_wrap__.*:DeprecationWarning",
+    # PennyLane reads the shape of a list of torch scalars that require a gradient by stacking them.
+    "ignore:Converting a tensor with requires_grad=True to a scalar:UserWarning:pennylane.math.single_dispatch",
+    # torch scripts its own decompositions when forward-mode differentiation is first used.
+    "ignore:.*torch.jit.script.*is deprecated:FutureWarning",
     # seaborn sets a degenerate xlim internally for single-category violin plots.
     "ignore:.*xlim.*:UserWarning",
 ]

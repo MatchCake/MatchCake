@@ -1,3 +1,4 @@
+import warnings
 from typing import Any, Callable, List
 
 import numpy as np
@@ -431,8 +432,11 @@ class TestNIFDifferentiationMethods:
             "autograd": (DecompositionUndefinedError, "traced outside torch"),
         }[interface]
 
-        with pytest.raises(error, match=message):
-            self.gradient(qnode, interface)
+        with warnings.catch_warnings():
+            # PennyLane says so itself when it decomposes the trainable matrix, before it fails
+            warnings.filterwarnings("ignore", "The two-qubit decomposition may not be differentiable", RuntimeWarning)
+            with pytest.raises(error, match=message):
+                self.gradient(qnode, interface)
 
     def test_qnode_with_a_gradient_transform_can_be_inspected(self):
         qnode = self.make_qnode(BODIES["SptmCompRxRx"], diff_method="parameter-shift")

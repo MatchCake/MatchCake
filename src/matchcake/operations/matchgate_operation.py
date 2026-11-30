@@ -21,6 +21,7 @@ from ..utils import (
     make_wires_continuous,
 )
 from ..utils.math import fermionic_operator_matmul
+from ..utils.operators import stack_nested
 from ..utils.torch_utils import is_traced_outside_torch, to_cpu, to_tensor
 from .single_particle_transition_matrices.single_particle_transition_matrix import (
     SingleParticleTransitionMatrixOperation,
@@ -308,8 +309,8 @@ class MatchgateOperation(Operation):
         is_matchgate = False
         if len(params) == 1 and isinstance(params[0], MatchgateParams):
             is_matchgate = True
-        elif len(params) == 1 and qml.math.ndim(params[0]) >= 2:
-            shape = qml.math.shape(params[0])
+        elif len(params) == 1 and qml.math.ndim(stack_nested(params[0])) >= 2:
+            shape = qml.math.shape(stack_nested(params[0]))
             if shape[-2:] == (4, 4):
                 is_matchgate = True
         if is_matchgate:

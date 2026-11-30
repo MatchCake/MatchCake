@@ -8,6 +8,7 @@ from pennylane.wires import Wires
 
 from .. import utils
 from ..utils.operators import split_angle_arguments
+from ..utils.torch_utils import cast_keeping_trace
 from .matchgate_operation import MatchgateOperation
 from .single_particle_transition_matrices.single_particle_transition_matrix import (
     SingleParticleTransitionMatrixOperation,
@@ -41,7 +42,7 @@ def _make_rot_matrix(param, direction: Literal["X", "Y", "Z"]):
     else:
         raise ValueError(f"Invalid direction {direction}.")
     return SingleParticleTransitionMatrixOperation.matrix_from_rows(
-        [[qml.math.cast(entry, "complex128") for entry in row] for row in rows]
+        [[cast_keeping_trace(entry, "complex128") for entry in row] for row in rows]
     )
 
 

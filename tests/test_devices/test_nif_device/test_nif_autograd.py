@@ -1,3 +1,4 @@
+import warnings
 from typing import Any, Callable
 
 import numpy as np
@@ -89,7 +90,7 @@ def _contracted_circuit(x: Any) -> None:
 
 def _matrix_of_a_matchgate(x: Any) -> None:
     cos, sin = qml.math.cos(x[0] / 2), qml.math.sin(x[0] / 2)
-    zero = 0.0 * cos
+    zero = 0.0 * cos + 0j
     matrix = qml.math.stack(
         [
             qml.math.stack([cos + 0j, zero, zero, -1j * sin]),
@@ -428,4 +429,38 @@ class TestNIFAutograd:
         )
         np.testing.assert_allclose(
             torch_gradient.numpy(), expected, atol=ATOL_MATRIX_COMPARISON, rtol=RTOL_MATRIX_COMPARISON
+        )
+
+    @pytest.mark.parametrize("shots", [None, 20])
+    @pytest.mark.parametrize("body_name", ["matchcake_gates", "product_state"])
+    def test_circuit_with_pennylane_numpy_parameters_does_not_warn(self, body_name: str, shots: Any):
+        qnode = qml.set_shots(self.make_qnode(BODIES[body_name], MEASUREMENTS["probs"]), shots=shots)
+        with warnings.catch_warnings():
+            warnings.simplefilter("error")
+            probabilities = qnode(qml.numpy.array(ANGLES, requires_grad=False))
+        np.testing.assert_allclose(np.sum(np.asarray(probabilities)), 1.0, atol=ATOL_MATRIX_COMPARISON)
+
+    @pytest.mark.parametrize("body_name", ["matchcake_gates", "product_state", "matrix_of_a_matchgate"])
+    def test_gradient_through_autograd_does_not_warn(self, body_name: str):
+        qnode = self.make_qnode(BODIES[body_name], MEASUREMENTS["expval"])
+        with warnings.catch_warnings():
+            warnings.simplefilter("error")
+            gradient = qml.grad(qnode)(qml.numpy.array(ANGLES, requires_grad=True))
+        expected = self.torch_jacobian(BODIES[body_name], MEASUREMENTS["expval"], ANGLES)
+        np.testing.assert_allclose(gradient, expected, atol=ATOL_MATRIX_COMPARISON, rtol=RTOL_MATRIX_COMPARISON)
+
+    def test_reduced_state_with_pennylane_numpy_parameters_does_not_warn(self):
+        # the displacement vector of a superposed state is evolved next to the covariance matrix
+        def circuit(x):
+            _product_state(x)
+            SptmCompRxRx(x[0], x[1], wires=[0, 1])
+            return reduced_state(wires=[0, 1])
+
+        qnode = qml.QNode(circuit, NonInteractingFermionicDevice(wires=N_WIRES))
+        with warnings.catch_warnings():
+            warnings.simplefilter("error")
+            state = qnode(qml.numpy.array(ANGLES, requires_grad=False))
+        expected = qnode(ANGLES)
+        np.testing.assert_allclose(
+            np.asarray(state.covariance_matrix), np.asarray(expected.covariance_matrix), atol=ATOL_MATRIX_COMPARISON
         )

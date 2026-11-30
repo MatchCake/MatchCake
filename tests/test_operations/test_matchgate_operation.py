@@ -309,7 +309,7 @@ class TestMatchgateOperation:
 
         def loss(theta):
             cos, sin = qml.math.cos(theta / 2), qml.math.sin(theta / 2)
-            zero = 0.0 * cos
+            zero = 0.0 * cos + 0j
             matrix = qml.math.stack(
                 [
                     qml.math.stack([cos + 0j, zero, zero, -1j * sin]),
