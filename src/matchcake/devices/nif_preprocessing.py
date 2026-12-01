@@ -7,11 +7,13 @@ from pennylane.measurements import ExpectationMP
 from pennylane.operation import Operator
 from pennylane.ops.op_math import Prod, SProd, Sum
 from pennylane.ops.qubit import Projector
+from pennylane.ops.qubit.observables import BasisStateProjector
 from pennylane.tape import QuantumScript
 from pennylane.typing import PostprocessingFn, ResultBatch
 
 from .. import utils
 from ..observables.batch_hamiltonian import BatchHamiltonian
+from ..observables.batch_projector import BatchProjector
 from ..typing import TensorLike
 
 _SINGLE_PRECISION = (torch.float32, torch.complex64)
@@ -25,10 +27,12 @@ def live_observable(observable: Operator, r_dtype: Optional[torch.dtype] = None)
     in-place coefficient update, ``H + H`` adds into its shared coefficient tensors in place, and
     the simplification fallback of ``Sum.terms()`` accumulates into the caller's own coefficient
     tensor on every call. Such an observable (a sum, scalar product, product, adjoint or power at
-    the top level) is rebuilt from :func:`~matchcake.utils.pauli_decomposition.live_pauli_terms`,
+    the top level) is rebuilt from :meth:`~matchcake.utils.pauli_decomposition.PauliDecomposition.live_pauli_terms`,
     whose coefficients are computed from the caller's, so gradients with respect to them still flow.
     A part without a Pauli representation, such as a projector, is reduced there as ``Sum.terms()``
-    reduces it, so that ``P @ I`` is measured as ``P``. The coefficients are given the precision of
+    reduces it, so that ``P @ I`` is measured as ``P``. What is left of it is measured whole when it
+    is a projector on a basis state or a Hermitian matrix, and is expanded into Pauli words from its matrix otherwise:
+    ``Z(1) @ P``, a Hadamard, the adjoint of a projector. The coefficients are given the precision of
     a single-precision device, see :func:`_in_working_precision`.
 
     A Hamiltonian is read through ``LinearCombination.terms()``, which already returns its own
@@ -39,6 +43,8 @@ def live_observable(observable: Operator, r_dtype: Optional[torch.dtype] = None)
     same grouping. A Hamiltonian term that carries a trainable scalar of its own, such as
     ``w * Z(0)``, is the exception: the device's expval strategies read that scalar as a constant,
     so it is folded into the Hamiltonian coefficient here, see :func:`_has_trainable_term_scalar`.
+    A Hamiltonian with a term the device cannot measure as written, such as ``0.5 * P`` or
+    ``Z(0) + P``, is rebuilt term by term too, see :func:`_has_unmeasurable_term`.
 
     A grouped sum is rebuilt by :func:`_live_grouped_sum`, which keeps its grouping.
 
@@ -59,13 +65,17 @@ def live_observable(observable: Operator, r_dtype: Optional[torch.dtype] = None)
             return _live_grouped_hamiltonian(observable, r_dtype)
     elif getattr(observable, "grouping_indices", None) is not None:
         return _live_grouped_sum(observable, r_dtype)
-    if _is_read_live(observable) and not _has_trainable_term_scalar(observable):
+    if (
+        _is_read_live(observable)
+        and not _has_trainable_term_scalar(observable)
+        and not _has_unmeasurable_term(observable)
+    ):
         return _with_array_coefficients(observable, r_dtype)
     coefficients, operators = utils.live_pauli_terms(
-        observable, keep_non_pauli=True, keep_trainable=_is_measurable_term
+        observable, keep_non_pauli=True, keep_trainable=_is_measurable_term, keep_whole=_is_measured_whole
     )
     if not operators or any(operator is observable for operator in operators) or _is_identity_only(operators):
-        return observable
+        return _with_array_coefficients(observable, r_dtype) if _is_read_live(observable) else observable
     return qml.Hamiltonian(_in_working_precision(coefficients, observable, r_dtype), operators)
 
 
@@ -245,6 +255,45 @@ def _live_grouped_sum(observable: Operator, r_dtype: Optional[torch.dtype] = Non
     groups.extend((index,) for index in range(len(cached_words), len(words)))
     rebuilt.grouping_indices = tuple(groups)
     return rebuilt
+
+
+def _is_measured_whole(operator: Operator) -> bool:
+    """Whether the device measures an operator without a Pauli representation as it is.
+
+    A projector on a state vector is not one of them: the device has no measurement of its own for it.
+
+    :param operator: The operator.
+    :return: ``True`` for a projector on a basis state, a batch of them, or a Hermitian matrix.
+    :rtype: bool
+    """
+    return isinstance(operator, (BasisStateProjector, BatchProjector, qml.Hermitian))
+
+
+def _has_unmeasurable_term(observable: Operator) -> bool:
+    """Whether a Hamiltonian, or a scalar multiple of one, has a term the device cannot measure as written.
+
+    The device measures each term of a Hamiltonian as one observable: a projector or a Hermitian
+    matrix on its own, or anything its expval strategies can expand into Pauli words. A term such as
+    ``0.5 * P`` or ``Z(0) + P`` is neither, so the Hamiltonian holding it is rebuilt term by term.
+
+    :param observable: The observable.
+    :return: ``True`` if a term of the underlying Hamiltonian is neither measured whole nor
+        Pauli-decomposable. ``False`` for a ``BatchHamiltonian``, which the device evaluates itself.
+    :rtype: bool
+    """
+    base = observable
+    while isinstance(base, SProd):
+        base = base.base
+    if not isinstance(base, qml.ops.LinearCombination) or isinstance(base, BatchHamiltonian):
+        return False
+    for operator in base.ops:
+        if utils.has_live_terms(operator) or _is_measured_whole(operator):
+            continue
+        try:
+            utils.live_pauli_sentence(operator)
+        except TypeError:
+            return True
+    return False
 
 
 def _is_measurable_term(operator: Operator) -> bool:

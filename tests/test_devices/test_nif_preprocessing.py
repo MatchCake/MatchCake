@@ -6,7 +6,7 @@ import pytest
 import torch
 from pennylane import numpy as pnp
 
-from matchcake import BatchHamiltonian
+from matchcake import BatchHamiltonian, utils
 from matchcake.devices.nif_preprocessing import (
     _in_working_precision,
     _restored,
@@ -496,3 +496,49 @@ class TestNifPreprocessing:
         assert len(rebuilt_tapes[0].operations) == len(operations)
         assert all(new is old for new, old in zip(rebuilt_tapes[0].operations, operations))
         assert all(operation._stored_matrix is None for operation in operations[1:])
+
+    @pytest.mark.parametrize(
+        "make_observable",
+        [
+            lambda: qml.Hadamard(2),
+            lambda: qml.Projector([0], wires=[2]) @ qml.Z(1),
+            lambda: qml.adjoint(qml.Projector([1], wires=[0]) + qml.Z(2)),
+            lambda: (qml.Z(0) + qml.Projector([1], wires=[0])) ** 2,
+            lambda: qml.Hamiltonian([0.5, 1.0], [qml.Z(0) + 0.5 * qml.Projector([0], wires=[1]), qml.Z(2)]),
+            lambda: qml.Hamiltonian([0.5, 0.3], [0.5 * qml.Projector([0], wires=[1]), qml.X(1) @ qml.X(2)]),
+            lambda: 2.0 * qml.Hamiltonian([0.5, 0.3], [qml.Hadamard(1), qml.X(1) @ qml.X(2)]),
+        ],
+    )
+    def test_a_part_the_device_cannot_measure_whole_is_expanded_into_words(
+        self, make_observable: Callable[[], qml.operation.Operator]
+    ) -> None:
+        observable = make_observable()
+        rebuilt = live_observable(observable)
+        assert all(
+            isinstance(operator, (qml.Projector, qml.Hermitian)) or utils.has_live_terms(operator)
+            for operator in rebuilt.ops
+        )
+        np.testing.assert_allclose(
+            qml.matrix(rebuilt, wire_order=range(N_QUBITS)),
+            qml.matrix(observable, wire_order=range(N_QUBITS)),
+            atol=ATOL_SCALAR_COMPARISON,
+            rtol=RTOL_SCALAR_COMPARISON,
+        )
+
+    def test_a_hamiltonian_of_terms_the_device_measures_keeps_them_as_written(self) -> None:
+        terms = [qml.Projector([0], wires=[1]), qml.Z(0) @ qml.Z(1) + 0.5 * qml.X(2), qml.Z(2)]
+        rebuilt = live_observable(qml.Hamiltonian([0.5, 0.2, 0.1], terms))
+        assert all(new is old for new, old in zip(rebuilt.ops, terms))
+
+    def test_a_hamiltonian_term_of_zero_weight_is_read_again_after_an_update_in_place(self) -> None:
+        weight = torch.tensor(0.0, dtype=torch.float64)
+        term = qml.Z(0) + qml.s_prod(weight, qml.Projector([0], wires=[1]))
+        observable = qml.Hamiltonian([0.5, 1.0], [term, qml.Z(2)])
+        assert not any(isinstance(operator, qml.Projector) for operator in live_observable(observable).ops)
+        with torch.no_grad():
+            weight += 0.5
+        assert any(isinstance(operator, qml.Projector) for operator in live_observable(observable).ops)
+
+    def test_a_batch_hamiltonian_is_left_to_the_device(self) -> None:
+        observable = BatchHamiltonian([0.5, 0.2], [qml.Z(0), qml.Z(1)])
+        assert live_observable(observable) is observable

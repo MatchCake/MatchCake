@@ -257,7 +257,7 @@ class MPfaffianExpvalStrategy(ExpvalStrategy):
     def _terms_of(observable: Operator) -> tuple:
         """Return ``(coeffs, ops)`` for the observable as a sum of Pauli terms.
 
-        Uses :func:`~matchcake.utils.pauli_decomposition.live_pauli_terms`, which reads a
+        Uses :meth:`~matchcake.utils.pauli_decomposition.PauliDecomposition.live_pauli_terms`, which reads a
         Hamiltonian of plain Pauli words through its own ``terms()`` and walks any other
         expression tree. An observable without a Pauli decomposition is reduced as
         ``observable.terms()`` would reduce it, keeping its parts without one as terms of

@@ -13,7 +13,9 @@ from pennylane.ops.op_math import Adjoint, ChangeOpBasis, Pow, Prod, SProd, Sum
 from pennylane.pauli import PauliWord
 
 import matchcake.utils.pauli_decomposition as pauli_decomposition_module
+from matchcake import utils
 from matchcake.utils.pauli_decomposition import (
+    PauliDecomposition,
     has_live_terms,
     live_pauli_sentence,
     live_pauli_terms,
@@ -698,8 +700,8 @@ class TestPauliDecomposition:
             ]
             return qml.prod(*factors, qml.Z(2) + 0.0 * qml.Projector([1], wires=[2]))
 
-        assert len(pauli_decomposition_module._distributed(product(False))) == 1
-        assert len(pauli_decomposition_module._distributed(product(True))) == 8
+        assert len(PauliDecomposition._distributed(product(False))) == 1
+        assert len(PauliDecomposition._distributed(product(True))) == 8
 
     def test_a_product_that_fails_to_simplify_is_multiplied_out_exactly(self) -> None:
         """``t t^dagger`` with ``t = (Y1 + Z0 Z2)(0.25 Y3 + 2 Y0 + 0 P2 + 0.75 Y3 - 1.5 Y0 X3 + 0 H1)`` in
@@ -869,9 +871,7 @@ class TestPauliDecomposition:
         n_terms = 600
         for index in range(1, n_terms):
             observable = qml.sum(observable, (0.5 + index) * words[index % 3])
-        with mock.patch.object(
-            pauli_decomposition_module, "_accumulate", wraps=pauli_decomposition_module._accumulate
-        ) as accumulate:
+        with mock.patch.object(PauliDecomposition, "_accumulate", wraps=PauliDecomposition._accumulate) as accumulate:
             live_pauli_sentence(observable)
         assert accumulate.call_count <= 4 * n_terms
 
@@ -1027,3 +1027,135 @@ class TestPauliDecomposition:
         gradient = qml.grad(total)(weights)
         assert shapes == [(2,), (2,)]
         np.testing.assert_allclose(gradient, [1.0, 0.0], atol=ATOL_SCALAR_COMPARISON, rtol=RTOL_SCALAR_COMPARISON)
+
+    @pytest.mark.parametrize(
+        "make_operator",
+        [
+            lambda: qml.Hadamard(1),
+            lambda: qml.Projector([0, 1], wires=[0, 2]),
+            lambda: qml.Projector(np.array([1.0, 1.0j]) / np.sqrt(2), wires=[1]),
+            lambda: qml.Hermitian(np.array([[0.3, 0.2 - 0.1j], [0.2 + 0.1j, -0.5]]), wires=[2]),
+            lambda: qml.Hermitian(np.diag([1.0, -1.0, 0.5, 2.0]), wires=[2, 0]),
+            lambda: qml.pow(qml.X(0), 0.5),
+            lambda: qml.pow(qml.X(0) + 2.0 * qml.Z(0), -1),
+            lambda: qml.Projector([1], wires=[2]) @ qml.Z(1),
+            lambda: qml.adjoint(qml.Projector([1], wires=[0]) + qml.Z(2)),
+            lambda: (qml.Z(0) + qml.Projector([1], wires=[0])) ** 2,
+            lambda: qml.Hamiltonian([0.5, 1.0], [qml.Z(0) + 0.5 * qml.Projector([0], wires=[1]), qml.Hadamard(2)]),
+        ],
+    )
+    def test_a_part_without_a_pauli_representation_is_expanded_from_its_matrix(
+        self, make_operator: Callable[[], qml.operation.Operator]
+    ) -> None:
+        operator = make_operator()
+        with pytest.raises(TypeError):
+            live_pauli_sentence(operator)
+        sentence = live_pauli_sentence(operator, from_matrix=True)
+        actual = sum(self.scalar_value(value) * self.word_matrix(word) for word, value in sentence.items())
+        np.testing.assert_allclose(
+            actual,
+            qml.matrix(operator, wire_order=WIRES),
+            atol=ATOL_MATRIX_COMPARISON,
+            rtol=RTOL_MATRIX_COMPARISON,
+        )
+
+    @pytest.mark.parametrize(
+        "make_operator",
+        [
+            lambda: qml.Projector([0] * 7, wires=range(7)),
+            lambda: qml.RX(np.array([0.1, 0.2]), wires=0),
+            lambda: qml.Z(0) + qml.Projector([0] * 7, wires=range(7)) @ qml.X(0),
+        ],
+    )
+    def test_a_part_without_a_single_small_matrix_is_refused(
+        self, make_operator: Callable[[], qml.operation.Operator]
+    ) -> None:
+        with pytest.raises(TypeError, match="no single matrix on at most 6 wires"):
+            live_pauli_sentence(make_operator(), from_matrix=True)
+
+    def test_a_part_the_caller_does_not_measure_whole_is_expanded_into_words(self) -> None:
+        projector = qml.Projector([0], wires=[2])
+        observable = qml.sum(projector, (2.0 * projector) @ qml.Z(1), qml.Hadamard(0), 0.5 * qml.X(0))
+        coefficients, operators = live_pauli_terms(
+            observable, keep_non_pauli=True, keep_whole=lambda operator: isinstance(operator, qml.Projector)
+        )
+        assert sum(isinstance(operator, qml.Projector) for operator in operators) == 1
+        assert all(isinstance(operator, qml.Projector) or has_live_terms(operator) for operator in operators)
+        assert sum(isinstance(operator, qml.X) for operator in operators) == 1
+        actual = sum(
+            self.scalar_value(value) * qml.matrix(operator, wire_order=WIRES)
+            for value, operator in zip(coefficients, operators)
+        )
+        np.testing.assert_allclose(
+            actual,
+            qml.matrix(observable, wire_order=WIRES),
+            atol=ATOL_MATRIX_COMPARISON,
+            rtol=RTOL_MATRIX_COMPARISON,
+        )
+
+    def test_every_part_stays_whole_when_the_caller_does_not_say_which_to_keep(self) -> None:
+        observable = qml.Z(0) + qml.Projector([0], wires=[2]) @ qml.Z(1)
+        _, operators = live_pauli_terms(observable, keep_non_pauli=True)
+        assert any(isinstance(operator, Prod) and not has_live_terms(operator) for operator in operators)
+
+    def test_a_part_without_a_matrix_to_expand_it_from_stays_whole(self) -> None:
+        observable = qml.Z(0) + qml.Projector([0] * 7, wires=range(7)) @ qml.X(0)
+        _, operators = live_pauli_terms(observable, keep_non_pauli=True, keep_whole=lambda operator: False)
+        assert len(operators) == 2
+        assert isinstance(operators[1], Prod) and not has_live_terms(operators[1])
+
+    def test_a_part_expanded_from_a_trainable_matrix_keeps_its_gradient(self) -> None:
+        matrix = torch.tensor([[0.3, 0.2], [0.2, -0.5]], dtype=torch.float64, requires_grad=True)
+        observable = qml.Z(1) + qml.Hermitian(matrix, wires=[0]) @ qml.Z(1)
+        coefficients, operators = live_pauli_terms(observable, keep_non_pauli=True, keep_whole=lambda operator: False)
+        assert all(has_live_terms(operator) for operator in operators)
+        # The coefficients of I, X and Z of the matrix are (m00 + m11) / 2, (m01 + m10) / 2 and (m00 - m11) / 2.
+        (gradient,) = torch.autograd.grad(torch.real(coefficients).sum(), [matrix])
+        torch.testing.assert_close(
+            gradient,
+            torch.tensor([[1.0, 0.5], [0.5, 0.0]], dtype=torch.float64),
+            atol=ATOL_SCALAR_COMPARISON,
+            rtol=RTOL_SCALAR_COMPARISON,
+        )
+
+    def test_a_trainable_matrix_keeps_the_words_whose_coefficient_is_zero(self) -> None:
+        """A zero coefficient still has a gradient with respect to the entries of the matrix."""
+        diagonal = torch.tensor([0.3, -0.2, 0.5, 0.1], dtype=torch.float64)
+        matrix = torch.diag(diagonal).requires_grad_()
+        sentence = live_pauli_sentence(qml.Hermitian(matrix, wires=[0, 1]) @ qml.Z(2), from_matrix=True)
+        assert len(sentence) == 16
+        assert len(live_pauli_sentence(qml.Hermitian(torch.diag(diagonal), wires=[0, 1]), from_matrix=True)) == 4
+        (gradient,) = torch.autograd.grad(torch.real(sentence[PauliWord({0: "X", 1: "X", 2: "Z"})]), [matrix])
+        expected = torch.zeros(4, 4, dtype=torch.float64)
+        # X X has ones on the anti-diagonal, and its coefficient is tr(P M) / 4.
+        expected[[0, 1, 2, 3], [3, 2, 1, 0]] = 0.25
+        torch.testing.assert_close(gradient, expected, atol=ATOL_SCALAR_COMPARISON, rtol=RTOL_SCALAR_COMPARISON)
+
+    @pytest.mark.parametrize("wrapper", [lambda operator: operator**2, qml.adjoint])
+    def test_a_hamiltonian_left_with_one_non_pauli_term_is_multiplied_out(self, wrapper: Callable) -> None:
+        """PennyLane's ``simplify`` asks the lone projector for its terms, which it does not have."""
+        hamiltonian = qml.Hamiltonian([1.0, 0.0], [qml.Projector([1], wires=[0]), qml.X(0)])
+        coefficients, operators = live_pauli_terms(wrapper(hamiltonian), keep_non_pauli=True)
+        assert len(operators) == 1
+        np.testing.assert_allclose(
+            self.scalar_value(coefficients[0]) * qml.matrix(operators[0]),
+            np.diag([0.0, 1.0]),
+            atol=ATOL_MATRIX_COMPARISON,
+            rtol=RTOL_MATRIX_COMPARISON,
+        )
+
+    @pytest.mark.parametrize(
+        "name",
+        [
+            "has_live_terms",
+            "live_pauli_sentence",
+            "live_pauli_terms",
+            "pauli_word_product",
+            "read_coefficient",
+            "stacked_coefficients",
+        ],
+    )
+    def test_the_module_functions_are_the_public_methods_of_the_class(self, name: str) -> None:
+        assert getattr(pauli_decomposition_module, name) == getattr(PauliDecomposition, name)
+        assert getattr(utils, name) == getattr(PauliDecomposition, name)
+        assert utils.PauliDecomposition is PauliDecomposition
