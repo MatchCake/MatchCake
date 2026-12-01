@@ -18,6 +18,8 @@ from ..configs import (
     ATOL_APPROX_COMPARISON,
     ATOL_MATRIX_COMPARISON,
     ATOL_SCALAR_COMPARISON,
+    GRADCHECK_ATOL,
+    GRADCHECK_EPS,
     RTOL_APPROX_COMPARISON,
     RTOL_MATRIX_COMPARISON,
     RTOL_SCALAR_COMPARISON,
@@ -282,6 +284,37 @@ class TestPfaffian:
             atol=ATOL_APPROX_COMPARISON,
             rtol=10 * RTOL_APPROX_COMPARISON,
         )
+
+    def test_pfaffian_signed_complex_grads_with_real_valued_input(self):
+        # Every Pfaffian is real here, and the gradient along the imaginary direction is not zero.
+        n = 6
+        weight = 0.7 - 0.4j
+        generator = torch.Generator().manual_seed(0)
+        theta = torch.randn(n * (n - 1) // 2, dtype=torch.float64, generator=generator)
+        theta = theta.to(torch.complex128).requires_grad_()
+        assert gradcheck(
+            lambda t: torch.real(weight * pfaffian(self.skew_from_upper(t, n), sign=True)),
+            (theta,),
+            eps=GRADCHECK_EPS,
+            atol=GRADCHECK_ATOL,
+        )
+
+    @pytest.mark.parametrize("chunk_size", [None, 2])
+    def test_pfaffian_signed_complex_grads_match_torch_pfaffian_when_batch_is_real(self, chunk_size):
+        weight = 0.7 - 0.4j
+        generator = torch.Generator().manual_seed(0)
+        matrix = torch.randn(3, 6, 6, dtype=torch.float64, generator=generator).to(torch.complex128)
+
+        def gradient(function):
+            leaf = matrix.clone().requires_grad_()
+            upper = torch.triu(leaf, diagonal=1)
+            values = function(upper - upper.transpose(-1, -2))
+            return torch.autograd.grad(torch.real(weight * values).sum(), [leaf])[0]
+
+        actual = gradient(lambda skew: pfaffian(skew, sign=True, chunk_size=chunk_size))
+        expected = gradient(lambda skew: torch_pfaffian.pfaffian(skew, sign=True))
+        assert float(expected.imag.abs().max()) > ATOL_MATRIX_COMPARISON
+        torch.testing.assert_close(actual, expected, atol=ATOL_MATRIX_COMPARISON, rtol=RTOL_MATRIX_COMPARISON)
 
     def test_signed_pfaffian_numpy_input(self):
         matrix = np.array([[0.0, 3.0], [-3.0, 0.0]])
