@@ -50,8 +50,13 @@ def live_observable(observable: Operator, r_dtype: Optional[torch.dtype] = None)
 
     Also returned unchanged, so that it takes exactly the path it took before: a plain Pauli word; a
     scalar multiple of a Hamiltonian or of a word, which ``SProd.terms()`` reads through the base's
-    own ``terms()``; one with no Pauli part; and one reducing to a multiple of the identity or to
-    nothing, which ``split_non_commuting`` treats as an offset.
+    own ``terms()``; and one that is a single term the device measures whole.
+
+    An observable reducing to a multiple of the identity is rebuilt as that multiple, and one
+    reducing to nothing as zero times the identity, which ``split_non_commuting`` treats as an
+    offset. Handed over as it is, PennyLane would simplify it itself: that adds repeated terms into
+    the caller's coefficient tensors in place, loses the imaginary part of an unexpanded product,
+    and raises on a product that reduces to the identity.
 
     :param observable: The observable of a measurement.
     :param r_dtype: The real dtype of the device, double precision when not given.
@@ -74,8 +79,10 @@ def live_observable(observable: Operator, r_dtype: Optional[torch.dtype] = None)
     coefficients, operators = utils.live_pauli_terms(
         observable, keep_non_pauli=True, keep_trainable=_is_measurable_term, keep_whole=_is_measured_whole
     )
-    if not operators or any(operator is observable for operator in operators) or _is_identity_only(operators):
-        return _with_array_coefficients(observable, r_dtype) if _is_read_live(observable) else observable
+    if any(operator is observable for operator in operators):
+        return observable
+    if not operators:
+        return qml.s_prod(0.0, qml.Identity(observable.wires)) if len(observable.wires) else observable
     return qml.Hamiltonian(_in_working_precision(coefficients, observable, r_dtype), operators)
 
 
@@ -468,20 +475,19 @@ def _is_raw_result(output: TensorLike, results: ResultBatch) -> bool:
     return False
 
 
-def _identity_offset(observable: Operator) -> Optional[torch.Tensor]:
-    """The torch coefficient of an observable that is a multiple of the identity alone.
+def _identity_multiple(observable: Operator) -> Optional[Any]:
+    """The coefficient of an observable that is a multiple of the identity alone.
 
-    ``split_non_commuting`` measures nothing for such an observable and returns its coefficient
-    times a numpy array of ones, which numpy cannot multiply by a torch tensor. The coefficient is
-    read by the live expansion: ``terms()`` of a product simplifies it, which changes how PennyLane
-    splits it afterwards.
+    The coefficient is read by the live expansion: ``terms()`` of a product simplifies it, which
+    changes how PennyLane splits it afterwards.
 
     :param observable: The observable of an expectation value.
-    :return: The summed coefficient of its identity terms, real when its imaginary part is at
-        round-off level, when every term is an identity and the sum is a one-element torch tensor;
-        ``None`` otherwise.
-    :rtype: Optional[torch.Tensor]
+    :return: The summed coefficient of its identity terms when every term is an identity; ``None``
+        when it has another term, no term, or no Pauli representation.
+    :rtype: Optional[Any]
     """
+    if isinstance(observable, qml.Identity):
+        return 1.0
     if not isinstance(observable, (Sum, Prod, SProd)):
         return None
     try:
@@ -493,6 +499,20 @@ def _identity_offset(observable: Operator) -> Optional[torch.Tensor]:
     offset: Any = 0
     for coefficient in sentence.values():
         offset = offset + coefficient
+    return offset
+
+
+def _identity_offset(offset: Optional[Any]) -> Optional[torch.Tensor]:
+    """The coefficient of a multiple of the identity when it is a one-element torch tensor.
+
+    ``split_non_commuting`` measures nothing for such an observable and returns its coefficient
+    times a numpy array of ones, which numpy cannot multiply by a torch tensor.
+
+    :param offset: The coefficient returned by :func:`_identity_multiple`.
+    :return: The coefficient, real when its imaginary part is at round-off level, when it is a
+        one-element torch tensor; ``None`` otherwise.
+    :rtype: Optional[torch.Tensor]
+    """
     if not isinstance(offset, torch.Tensor) or offset.numel() != 1:
         return None
     return utils.stacked_coefficients([offset]).reshape(())
@@ -545,7 +565,9 @@ def nif_split_non_commuting(
     trainable coefficients that PennyLane's postprocessing leaves out of the result are multiplied
     back in, see :func:`_unit_coefficient_candidates`. A torch multiple of the identity is
     handed to PennyLane as a constant, which its postprocessing can multiply, and gets its
-    gradient back the same way, see :func:`_identity_offset`.
+    gradient back the same way, see :func:`_identity_offset`. Any other multiple of the identity,
+    for which PennyLane returns a numpy number, is returned as a torch tensor in the precision of
+    the device, like every other expectation value.
 
     :param tape: The circuit to split.
     :param r_dtype: The real dtype of the device, double precision when not given.
@@ -560,12 +582,16 @@ def nif_split_non_commuting(
         return [tape], lambda results: results[0]
     measurements = []
     identity_offsets: Dict[int, torch.Tensor] = {}
+    identity_constants: Set[int] = set()
     for index, measurement in enumerate(tape.measurements):
         if isinstance(measurement, ExpectationMP) and measurement.obs is not None:
             observable = live_observable(measurement.obs, r_dtype)
             if observable is not measurement.obs:
                 measurement = qml.expval(observable)
-            offset = None if tape.shots.has_partitioned_shots else _identity_offset(measurement.obs)
+            multiple = None if tape.shots.has_partitioned_shots else _identity_multiple(measurement.obs)
+            offset = _identity_offset(multiple)
+            if multiple is not None and offset is None:
+                identity_constants.add(index)
             if offset is not None:
                 constant = offset.detach()
                 measurement = qml.expval(qml.s_prod(constant.item(), qml.Identity(measurement.obs.wires)))
@@ -576,7 +602,7 @@ def nif_split_non_commuting(
         tape = tape.copy(measurements=measurements, operations=tape.operations)
     candidates = {} if tape.shots.has_partitioned_shots else _unit_coefficient_candidates(tape)
     tapes, postprocessing = qml.transforms.split_non_commuting(tape, grouping_strategy="wires")
-    if not candidates and not identity_offsets:
+    if not candidates and not identity_offsets and not identity_constants:
         return tapes, postprocessing
     n_measurements = len(tape.measurements)
 
@@ -590,6 +616,9 @@ def nif_split_non_commuting(
             outputs[index] = _restored(outputs[index], 1.0, difference)
             if r_dtype is not None:
                 outputs[index] = outputs[index].to(_like_precision(outputs[index].dtype, r_dtype))
+        for index in identity_constants:
+            constant = qml.math.asarray(outputs[index], like="torch")
+            outputs[index] = constant.to(_like_precision(constant.dtype, r_dtype or torch.float64))
         return outputs[0] if n_measurements == 1 else tuple(outputs)
 
     return tapes, differentiable_postprocessing

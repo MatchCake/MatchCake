@@ -1086,3 +1086,107 @@ class TestLiveObservableCoefficients:
             atol=ATOL_SCALAR_COMPARISON,
             rtol=RTOL_SCALAR_COMPARISON,
         )
+
+    def test_a_sum_of_repeated_non_pauli_terms_that_cancels_leaves_the_weights_untouched(self) -> None:
+        """PennyLane's simplification added the second weight into the first on every call."""
+        weights = torch.tensor([0.5, -0.5], dtype=torch.float64)
+        projector = qml.Projector([0], wires=[1])
+        observable = qml.dot(weights, [projector, projector])
+        device = NIFDevice(wires=N_QUBITS)
+        for _ in range(3):
+            value = float(qml.math.to_numpy(self.expectation(device, observable)))
+            np.testing.assert_allclose(value, 0.0, atol=ATOL_SCALAR_COMPARISON)
+            torch.testing.assert_close(weights, torch.tensor([0.5, -0.5], dtype=torch.float64), atol=0, rtol=0)
+
+    def test_an_observable_minus_itself_is_zero_and_leaves_its_weight_untouched(self) -> None:
+        weight = torch.tensor(0.3, dtype=torch.float64)
+        term = qml.s_prod(weight, qml.Projector([0], wires=[0]) + qml.Projector([0], wires=[1]))
+        value = float(qml.math.to_numpy(self.expectation(NIFDevice(wires=N_QUBITS), term - term)))
+        np.testing.assert_allclose(value, 0.0, atol=ATOL_SCALAR_COMPARISON)
+        assert float(weight) == 0.3
+
+    def test_trainable_weights_of_repeated_non_pauli_terms_that_cancel_get_their_gradients(self) -> None:
+        """Both gradients are ``<P>``, although the value is zero."""
+        weights = torch.tensor([0.5, -0.5], dtype=torch.float64, requires_grad=True)
+        projector = qml.Projector([0], wires=[1])
+        value = self.expectation(NIFDevice(wires=N_QUBITS), qml.dot(weights, [projector, projector]))
+        (gradient,) = torch.autograd.grad(value, [weights])
+        expected = self.reference(qml.Projector([0], wires=[1]))
+        assert abs(expected) > ATOL_SCALAR_COMPARISON
+        np.testing.assert_allclose(
+            gradient.numpy(), [expected, expected], atol=ATOL_SCALAR_COMPARISON, rtol=RTOL_SCALAR_COMPARISON
+        )
+
+    @pytest.mark.parametrize(
+        "make_observable, expected",
+        [
+            (
+                lambda: (lambda a: qml.pow(a, 2) + qml.adjoint(qml.pow(a, 2)))(
+                    qml.Hamiltonian([1 + 1j, 0.5, 0.0], [qml.X(1), qml.Y(1), qml.Projector([0], wires=[0])])
+                ),
+                0.5,
+            ),
+            (
+                lambda: (lambda b: qml.prod(b, qml.adjoint(b)))(
+                    qml.prod(
+                        qml.prod(qml.Hamiltonian([1.5, 0.0], [qml.X(2), qml.Projector([0], wires=[0])]), qml.X(2)),
+                        qml.Y(2),
+                    )
+                ),
+                2.25,
+            ),
+            (lambda: qml.Hadamard(2) @ qml.Hadamard(2), 1.0),
+            (lambda: 0.3 * (qml.Hadamard(2) @ qml.Hadamard(2)), 0.3),
+        ],
+    )
+    def test_an_observable_with_a_non_pauli_part_reducing_to_the_identity_gives_its_multiple(
+        self, make_observable: Callable, expected: float
+    ) -> None:
+        value = complex(qml.math.to_numpy(self.expectation(NIFDevice(wires=N_QUBITS), make_observable())))
+        np.testing.assert_allclose(value, expected, atol=DOUBLE_PRECISION_ATOL, rtol=0)
+
+    def test_a_product_of_sums_with_repeated_non_pauli_terms_is_not_read_as_zero(self) -> None:
+        weights = torch.tensor([0.5, -0.25], dtype=torch.float64)
+        part = qml.Hadamard(1) + qml.Hadamard(2)
+        combination = qml.dot(weights, [part, part])
+        # The product is (0.25 (H_1 + H_2))^2 = 0.125 I + 0.125 H_1 H_2. The reference is written that
+        # way: default.qubit is itself off on the unexpanded product.
+        expected = self.reference(0.125 * qml.Identity(0) + 0.125 * (qml.Hadamard(1) @ qml.Hadamard(2)))
+        assert abs(expected) > ATOL_SCALAR_COMPARISON
+        value = self.expectation(NIFDevice(wires=N_QUBITS), combination @ combination)
+        np.testing.assert_allclose(
+            float(qml.math.to_numpy(value)), expected, atol=ATOL_SCALAR_COMPARISON, rtol=RTOL_SCALAR_COMPARISON
+        )
+
+    @pytest.mark.parametrize("r_dtype", [torch.float32, torch.float64])
+    @pytest.mark.parametrize(
+        "make_observable, expected",
+        [
+            (lambda: qml.Identity(0), 1.0),
+            (lambda: 0.3 * qml.Identity(0), 0.3),
+            (lambda: qml.pow(qml.X(0), 2), 1.0),
+            (lambda: qml.Hamiltonian([0.3], [qml.Hadamard(1) @ qml.Hadamard(1)]), 0.3),
+            (lambda: (lambda projector: (projector - projector) ** 2)(qml.Projector([0], wires=[1])), 0.0),
+            (lambda: qml.Hadamard(1) - qml.Hadamard(1), 0.0),
+        ],
+    )
+    def test_a_multiple_of_the_identity_is_returned_as_a_torch_tensor_in_the_precision_of_the_device(
+        self, make_observable: Callable, expected: float, r_dtype: torch.dtype
+    ) -> None:
+        value = self.expectation(NIFDevice(wires=N_QUBITS, r_dtype=r_dtype), make_observable())
+        assert isinstance(value, torch.Tensor)
+        assert value.dtype == r_dtype
+        np.testing.assert_allclose(float(value), expected, atol=ATOL_SCALAR_COMPARISON, rtol=RTOL_SCALAR_COMPARISON)
+
+    def test_a_multiple_of_the_identity_has_the_shape_of_a_batch_of_circuits(self) -> None:
+        angles = torch.tensor([0.1, 0.4, 0.7], dtype=torch.float64)
+        value = self.expectation(NIFDevice(wires=N_QUBITS), 0.3 * (qml.Hadamard(1) @ qml.Hadamard(1)), angles)
+        assert isinstance(value, torch.Tensor)
+        np.testing.assert_allclose(value.numpy(), [0.3] * 3, atol=ATOL_SCALAR_COMPARISON, rtol=RTOL_SCALAR_COMPARISON)
+
+    def test_a_trainable_weight_of_a_non_pauli_part_reducing_to_the_identity_gets_its_gradient(self) -> None:
+        weight = torch.tensor(0.7, dtype=torch.float64, requires_grad=True)
+        value = self.expectation(NIFDevice(wires=N_QUBITS), weight * (qml.Hadamard(1) @ qml.Hadamard(1)))
+        (gradient,) = torch.autograd.grad(value, [weight])
+        np.testing.assert_allclose(float(value), 0.7, atol=ATOL_SCALAR_COMPARISON, rtol=RTOL_SCALAR_COMPARISON)
+        np.testing.assert_allclose(float(gradient), 1.0, atol=ATOL_SCALAR_COMPARISON, rtol=RTOL_SCALAR_COMPARISON)
