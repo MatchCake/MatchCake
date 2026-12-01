@@ -28,7 +28,7 @@ autoray==0.8.4
     # via
     #   matchcake
     #   pennylane
-babel==2.18.0
+babel==2.19.0
     # via sphinx
 backports-tarfile==1.2.0 ; python_full_version < '3.12' and platform_machine != 'ppc64le' and platform_machine != 's390x'
     # via jaraco-context
@@ -40,7 +40,7 @@ beautifulsoup4==4.15.0
 bleach==6.4.0
     # via nbconvert
 build==1.6.1
-cachetools==8.0.2
+cachetools==8.0.3
     # via pennylane
 certifi==2026.11.20
     # via requests
@@ -50,7 +50,7 @@ cffi==2.1.1 ; implementation_name == 'pypy' or (platform_machine != 'ppc64le' an
     #   pyzmq
 cfgv==3.5.0
     # via pre-commit
-charset-normalizer==3.5.2
+charset-normalizer==3.5.3
     # via requests
 click==8.5.1
     # via jupyter-cache
@@ -70,7 +70,7 @@ contourpy==1.3.3 ; python_full_version < '3.12'
     # via matplotlib
 contourpy==1.4.0 ; python_full_version >= '3.12'
     # via matplotlib
-coverage==7.17.4
+coverage==7.17.5
     # via pytest-cov
 cryptography==50.0.2 ; platform_machine != 'ppc64le' and platform_machine != 's390x' and sys_platform == 'linux'
     # via secretstorage
@@ -108,12 +108,12 @@ executing==2.3.0
     # via stack-data
 fastjsonschema==2.22.3
     # via nbformat
-filelock==4.2.12
+filelock==4.3.2
     # via
     #   python-discovery
     #   torch
     #   virtualenv
-fonttools==4.68.0
+fonttools==4.69.1
     # via matplotlib
 fsspec==2026.9.0
     # via torch
@@ -140,7 +140,7 @@ ipykernel==7.4.0
     # via
     #   myst-nb
     #   nbmake
-ipython==9.18.1
+ipython==9.19.1
     # via
     #   ipykernel
     #   myst-nb
@@ -366,7 +366,7 @@ optype==0.17.1 ; python_full_version < '3.12'
     # via scipy-stubs
 optype==0.19.0 ; python_full_version >= '3.12'
     # via scipy-stubs
-packaging==26.3
+packaging==26.4
     # via
     #   build
     #   ipykernel
@@ -403,7 +403,7 @@ pexpect==4.9.0 ; sys_platform != 'emscripten' and sys_platform != 'win32'
 pillow==13.0.0
     # via matplotlib
 pip==26.3
-platformdirs==4.14.8
+platformdirs==4.14.9
     # via
     #   jupyter-core
     #   pylint
@@ -467,7 +467,7 @@ python-dateutil==4.0.0
     #   jupyter-client
     #   matplotlib
     #   pandas
-python-discovery==1.9.6
+python-discovery==1.9.8
     # via virtualenv
 pythonbasictools==0.0.4
     # via matchcake
@@ -591,7 +591,7 @@ threadpoolctl==3.8.0
     # via scikit-learn
 tinycss2==1.5.1
     # via bleach
-tomlkit==0.15.2
+tomlkit==0.15.3
     # via
     #   pennylane
     #   pylint
@@ -645,7 +645,7 @@ urllib3==2.8.0
     #   markdown-analysis
     #   requests
     #   twine
-virtualenv==21.15.12
+virtualenv==21.15.14
     # via pre-commit
 wcwidth==0.9.5
     # via prompt-toolkit
