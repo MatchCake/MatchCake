@@ -763,7 +763,7 @@ class TestLiveObservableCoefficients:
     @pytest.mark.parametrize(
         "build, n_tapes",
         [
-            (lambda weight: qml.Z(1) + weight * qml.Hadamard(2), 1),
+            (lambda weight: qml.Z(1) + weight * qml.Hadamard(2), 2),
             (lambda weight: qml.Z(1) + weight * qml.Hermitian(np.diag([1.0, -1.0]), wires=2), 1),
             (
                 lambda weight: (
@@ -776,9 +776,9 @@ class TestLiveObservableCoefficients:
     def test_a_trainable_term_that_vanishes_is_dropped_unless_the_device_measures_it(
         self, build: Callable, n_tapes: int
     ) -> None:
-        """The device cannot measure a Hadamard or a Hermitian at all, so both are dropped as
-        ``Sum.terms()`` drops them. The cancelled projector is measured, on a tape of its own, for the
-        gradient of its weight. The value is ``<Z_1>`` in the three cases."""
+        """A term ``w * Hermitian`` is dropped as ``Sum.terms()`` drops it. The Hadamard is expanded
+        into ``X`` and ``Z`` and the cancelled projector is measured, each on a tape of its own, for the
+        gradient of the weight. The value is ``<Z_1>`` in the three cases."""
         weight = torch.tensor(0.0, dtype=torch.float64, requires_grad=True)
         observable = build(weight)
 

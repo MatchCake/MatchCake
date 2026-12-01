@@ -25,6 +25,7 @@ from .majorana import (
 )
 from .operators import recursive_2in_operator, recursive_kron
 from .pauli_decomposition import (
+    PauliDecomposition,
     has_live_terms,
     live_pauli_sentence,
     live_pauli_terms,
