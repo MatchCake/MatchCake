@@ -3,6 +3,7 @@ import warnings
 from typing import Any, Dict, List, Optional, Tuple, Union, cast
 
 import numpy as np
+import pennylane as qml
 import torch
 from numpy.exceptions import ComplexWarning
 
@@ -43,6 +44,9 @@ REAL_TO_COMPLEX_DTYPE = {real: complex_ for complex_, real in COMPLEX_TO_REAL_DT
 def _torch_dtype_of(tensor: Any) -> torch.dtype:
     if isinstance(tensor, torch.Tensor):
         return tensor.dtype
+    if is_traced_outside_torch(tensor):
+        # a value traced by another library, such as autograd, cannot be converted: only its dtype is read
+        return torch.as_tensor(np.zeros((), dtype=qml.math.get_dtype_name(tensor))).dtype
     return torch.as_tensor(np.asarray(tensor)).dtype
 
 
@@ -89,6 +93,63 @@ def infer_complex_dtype(tensor: Any, default: torch.dtype = torch.complex128) ->
 def torch_dtype_name(dtype: torch.dtype) -> str:
     """Return the bare name of a ``torch`` dtype, e.g. ``torch.float32 -> "float32"``."""
     return str(dtype).rsplit(".", 1)[-1]
+
+
+def is_traced_outside_torch(x: Any) -> bool:
+    """Return whether a value belongs to autograd, jax or tensorflow without being a numpy array.
+
+    Such a value, an autograd box for example, cannot be converted to a torch tensor without losing
+    what its library traces. A PennyLane numpy tensor is a numpy array, so it is not one of them.
+
+    :param x: The value to check.
+    :type x: Any
+    :return: True for a value that must stay in its own library.
+    :rtype: bool
+    """
+    if isinstance(x, (torch.Tensor, np.ndarray, numbers.Number)):
+        return False
+    return qml.math.get_interface(x) in ("autograd", "jax", "tensorflow")
+
+
+def cast_keeping_trace(value: Any, dtype_name: str) -> Any:
+    """Cast a value to a dtype, by a promotion when autograd traces it.
+
+    Autograd differentiates a cast of a real value to a complex dtype by casting the complex
+    cotangent back, which NumPy reports as a loss of the imaginary part. The derivative of a sum
+    with a zero of the dtype takes the real part instead, without a warning.
+
+    :param value: The value to cast.
+    :type value: Any
+    :param dtype_name: The name of the dtype, such as ``"complex128"``. For a traced value, it must be
+        a dtype its own dtype can be promoted to.
+    :type dtype_name: str
+    :return: The value in the dtype, in its own library.
+    :rtype: Any
+    """
+    if is_traced_outside_torch(value) and qml.math.get_interface(value) == "autograd":
+        # zeros of the shape of the value, as NumPy 1 lets a 0-d array follow the precision of the value
+        return value + np.zeros(qml.math.shape(value), dtype=dtype_name)
+    return qml.math.cast(value, dtype_name)
+
+
+def to_torch_next_to(value: Any, reference: Any) -> Any:
+    """Convert an array to a torch tensor when it is combined with a torch tensor.
+
+    PennyLane warns when a tensor of autograd, such as a PennyLane numpy tensor, meets a torch tensor
+    in one operation, and then computes with torch. Converting the array first gives the same
+    result without the warning. A value traced by another library than torch is left as it is.
+
+    :param value: The value to convert.
+    :type value: Any
+    :param reference: The value it is combined with.
+    :type reference: Any
+    :return: A torch tensor on the device of the reference when the reference is a torch tensor and
+        the value an array, the value itself otherwise.
+    :rtype: Any
+    """
+    if isinstance(reference, torch.Tensor) and isinstance(value, np.ndarray):
+        return torch.as_tensor(np.asarray(value), device=reference.device)
+    return value
 
 
 def to_tensor(

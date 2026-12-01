@@ -41,7 +41,11 @@ class TorchLogm(torch.autograd.Function):
         M[..., :n, :n] = A_H
         M[..., n:, n:] = A_H
         M[..., :n, n:] = grads
-        return f(M)[..., :n, n:].to(inputs.dtype)
+        adjoint = f(M)[..., :n, n:]
+        if adjoint.is_complex() and not inputs.is_complex():
+            # the gradient with respect to a real input is the real part
+            adjoint = adjoint.real
+        return adjoint.to(inputs.dtype)
 
     @staticmethod
     def forward(ctx, tensor):

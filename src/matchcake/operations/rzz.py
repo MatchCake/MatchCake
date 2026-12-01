@@ -27,6 +27,25 @@ class Rzz(MatchgateOperation):
     :math:`\theta = k\pi` for :math:`k \in \mathbf{Z}`.
     """
 
+    num_params = 1
+    ndim_params = (0,)
+
+    @staticmethod
+    def compute_matrix(*params, **hyperparams):
+        """Compute the matrix of the gate from its angle.
+
+        :param params: The angle, shape () or (batch,).
+        :param hyperparams: Unused.
+        :return: The matchgate, shape (4, 4) or (batch, 4, 4), in the backend of the angle.
+        """
+        theta = params[0]
+        return mgp.MatchgateStandardParams(
+            a=qml.math.exp(-1j * theta / 2),
+            w=qml.math.exp(1j * theta / 2),
+            z=qml.math.exp(1j * theta / 2),
+            d=qml.math.exp(-1j * theta / 2),
+        ).matrix()
+
     @classmethod
     def random_params(cls, batch_size=None, **kwargs):
         params_shape = ([batch_size] if batch_size is not None else []) + [1]
@@ -42,17 +61,8 @@ class Rzz(MatchgateOperation):
         default_device: Optional[torch.device] = None,
         **kwargs,
     ):
-        super().__init__(
-            mgp.MatchgateStandardParams(
-                a=qml.math.exp(-1j * theta / 2),
-                w=qml.math.exp(1j * theta / 2),
-                z=qml.math.exp(1j * theta / 2),
-                d=qml.math.exp(-1j * theta / 2),
-            ),
-            wires=wires,
-            default_dtype=default_dtype,
-            default_device=default_device,
-            **kwargs,
+        self._init_from_gate_parameters(
+            theta, wires=wires, default_dtype=default_dtype, default_device=default_device, **kwargs
         )
 
     # TODO: Add constraints to the angle as n*pi/2

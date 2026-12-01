@@ -1,3 +1,4 @@
+import warnings
 from typing import Callable
 
 import numpy as np
@@ -133,12 +134,16 @@ class TestLiveObservableCoefficients:
         weights = self.make_weights(interface, [0.5, 0.3])
         observable = build(weights)
         device = NIFDevice(wires=N_QUBITS)
-        self.expectation(device, observable)
-        with torch.no_grad():
-            weights[0] = 5.0
-            weights[1] = -1.7
+        with warnings.catch_warnings():
+            # PennyLane says so itself when autograd weights meet the torch interface of the circuit
+            warnings.filterwarnings("ignore", "Contains tensors of types", UserWarning)
+            self.expectation(device, observable)
+            with torch.no_grad():
+                weights[0] = 5.0
+                weights[1] = -1.7
+            updated = float(self.expectation(device, observable))
         np.testing.assert_allclose(
-            float(self.expectation(device, observable)),
+            updated,
             # Built from python floats: default.qubit cannot evaluate a nested Hamiltonian of tensors.
             self.reference(build([5.0, -1.7])),
             atol=ATOL_SCALAR_COMPARISON,
@@ -199,7 +204,7 @@ class TestLiveObservableCoefficients:
             weight = torch.tensor(0.3, dtype=torch.float64, requires_grad=True)
             value = self.expectation(device, build(weight))
             value.backward()
-            results.append((float(value), float(torch.as_tensor(weight.grad))))
+            results.append((float(value.detach()), float(torch.as_tensor(weight.grad))))
         np.testing.assert_allclose(results[0], results[1], atol=ATOL_SCALAR_COMPARISON, rtol=RTOL_SCALAR_COMPARISON)
 
     @pytest.mark.parametrize(
@@ -245,8 +250,8 @@ class TestLiveObservableCoefficients:
         )
         torch.real(reference).backward()
         np.testing.assert_allclose(
-            (float(value), float(torch.as_tensor(angle.grad))),
-            (float(torch.real(reference)), float(torch.as_tensor(reference_angle.grad))),
+            (float(value.detach()), float(torch.as_tensor(angle.grad))),
+            (float(torch.real(reference).detach()), float(torch.as_tensor(reference_angle.grad))),
             atol=ATOL_SCALAR_COMPARISON,
             rtol=RTOL_SCALAR_COMPARISON,
         )
@@ -270,7 +275,7 @@ class TestLiveObservableCoefficients:
         device = NIFDevice(wires=N_QUBITS)
         for _ in range(3):
             np.testing.assert_allclose(
-                float(self.expectation(device, observable)),
+                float(self.expectation(device, observable).detach()),
                 expected,
                 atol=ATOL_SCALAR_COMPARISON,
                 rtol=RTOL_SCALAR_COMPARISON,
@@ -329,7 +334,7 @@ class TestLiveObservableCoefficients:
             weight = torch.tensor(value, dtype=torch.float64, requires_grad=True)
             result = torch.real(self.expectation(device, build(weight)))
             (gradient,) = torch.autograd.grad(result, weight)
-            outputs.append((float(result), float(gradient)))
+            outputs.append((float(result.detach()), float(gradient)))
         np.testing.assert_allclose(outputs[0], outputs[1], atol=ATOL_SCALAR_COMPARISON, rtol=RTOL_SCALAR_COMPARISON)
 
     def test_a_trainable_scalar_in_a_term_of_a_scaled_hamiltonian_gets_its_gradient(self) -> None:
@@ -340,7 +345,7 @@ class TestLiveObservableCoefficients:
         (gradient,) = torch.autograd.grad(result, weight)
         expected = self.reference(qml.Z(1))
         np.testing.assert_allclose(
-            (float(result), float(gradient)),
+            (float(result.detach()), float(gradient)),
             (-0.3 * expected, expected),
             atol=ATOL_SCALAR_COMPARISON,
             rtol=RTOL_SCALAR_COMPARISON,
@@ -366,7 +371,7 @@ class TestLiveObservableCoefficients:
             weight = torch.tensor(value, dtype=torch.float64, requires_grad=True)
             result = torch.real(self.expectation(device, build(weight)))
             (gradient,) = torch.autograd.grad(result, weight)
-            outputs.append((float(result), float(gradient)))
+            outputs.append((float(result.detach()), float(gradient)))
         np.testing.assert_allclose(outputs[0], outputs[1], atol=ATOL_SCALAR_COMPARISON, rtol=RTOL_SCALAR_COMPARISON)
 
     def test_a_trainable_multiple_of_the_identity_is_differentiated_among_other_measurements(self) -> None:
@@ -380,7 +385,7 @@ class TestLiveObservableCoefficients:
         first, second = run()
         (gradient,) = torch.autograd.grad(torch.real(second), weight)
         np.testing.assert_allclose(
-            (float(first), float(second), float(gradient)),
+            (float(first.detach()), float(second.detach()), float(gradient)),
             (self.reference(qml.Z(0)), 0.6, 1.0),
             atol=ATOL_SCALAR_COMPARISON,
             rtol=RTOL_SCALAR_COMPARISON,
@@ -397,7 +402,7 @@ class TestLiveObservableCoefficients:
         (gradient,) = torch.autograd.grad(result, weights)
         expected = self.reference(qml.Z(0))
         np.testing.assert_allclose(
-            (float(result), *gradient.tolist()),
+            (float(result.detach()), *gradient.tolist()),
             (sum(values) * expected, expected, expected),
             atol=ATOL_SCALAR_COMPARISON,
             rtol=RTOL_SCALAR_COMPARISON,
@@ -416,7 +421,7 @@ class TestLiveObservableCoefficients:
         (gradient,) = torch.autograd.grad(result, weight)
         expected = self.reference(qml.Z(0))
         np.testing.assert_allclose(
-            (float(result), float(gradient)),
+            (float(result.detach()), float(gradient)),
             (expected, 2.0 * expected),
             atol=ATOL_SCALAR_COMPARISON,
             rtol=RTOL_SCALAR_COMPARISON,
@@ -465,7 +470,7 @@ class TestLiveObservableCoefficients:
         result = torch.real(self.expectation(NIFDevice(wires=N_QUBITS), observable))
         (gradient,) = torch.autograd.grad(result, weight)
         np.testing.assert_allclose(
-            (float(result), float(gradient)),
+            (float(result.detach()), float(gradient)),
             (0.5 * self.reference(qml.Z(1)), self.reference(qml.Z(0))),
             atol=ATOL_SCALAR_COMPARISON,
             rtol=RTOL_SCALAR_COMPARISON,
@@ -485,7 +490,9 @@ class TestLiveObservableCoefficients:
         weight = torch.tensor(0.7, dtype=torch.float64, requires_grad=True)
         result = self.expectation(NIFDevice(wires=N_QUBITS), build(weight))
         assert not torch.as_tensor(result).is_complex()
-        np.testing.assert_allclose(float(result), expected, atol=ATOL_SCALAR_COMPARISON, rtol=RTOL_SCALAR_COMPARISON)
+        np.testing.assert_allclose(
+            float(result.detach()), expected, atol=ATOL_SCALAR_COMPARISON, rtol=RTOL_SCALAR_COMPARISON
+        )
 
     def test_a_trainable_multiple_of_the_identity_keeps_the_precision_of_the_device(self) -> None:
         weight = torch.tensor(0.7, dtype=torch.float64, requires_grad=True)
@@ -544,7 +551,7 @@ class TestLiveObservableCoefficients:
             weight = torch.tensor(0.7, dtype=torch.float64, requires_grad=True)
             value = self.expectation(device, qml.s_prod(weight, qml.s_prod(np.array(0.5), WORDS[0]) + WORDS[1]))
             value.backward()
-            results.append((float(value), float(torch.as_tensor(weight.grad))))
+            results.append((float(value.detach()), float(torch.as_tensor(weight.grad))))
         np.testing.assert_allclose(results[0], results[1], atol=ATOL_SCALAR_COMPARISON, rtol=RTOL_SCALAR_COMPARISON)
 
     def test_an_identity_term_with_a_pennylane_numpy_weight_keeps_a_torch_result(self) -> None:
@@ -552,10 +559,13 @@ class TestLiveObservableCoefficients:
         values = []
         for device in (NIFDevice(wires=N_QUBITS), qml.device("default.qubit", wires=N_QUBITS)):
             angle = torch.tensor(0.4, dtype=torch.float64, requires_grad=True)
-            value = self.expectation(device, qml.Identity(0) + pnp.array(0.3) * WORDS[0], angle)
+            with warnings.catch_warnings():
+                # PennyLane says so itself when the autograd weight meets the torch angle
+                warnings.filterwarnings("ignore", "Contains tensors of types", UserWarning)
+                value = self.expectation(device, qml.Identity(0) + pnp.array(0.3) * WORDS[0], angle)
             assert isinstance(value, torch.Tensor)
             value.backward()
-            values.append((float(value), float(torch.as_tensor(angle.grad))))
+            values.append((float(value.detach()), float(torch.as_tensor(angle.grad))))
         np.testing.assert_allclose(values[0], values[1], atol=ATOL_SCALAR_COMPARISON, rtol=RTOL_SCALAR_COMPARISON)
 
     def test_a_nested_one_element_weight_keeps_circuit_broadcasting(self) -> None:
@@ -780,7 +790,7 @@ class TestLiveObservableCoefficients:
         tapes, _ = qml.workflow.construct_batch(run, level="device")()
         assert len(tapes) == n_tapes
         np.testing.assert_allclose(
-            float(run()), self.reference(qml.Z(1)), atol=ATOL_SCALAR_COMPARISON, rtol=RTOL_SCALAR_COMPARISON
+            float(run().detach()), self.reference(qml.Z(1)), atol=ATOL_SCALAR_COMPARISON, rtol=RTOL_SCALAR_COMPARISON
         )
 
     @pytest.mark.parametrize(
@@ -939,7 +949,9 @@ class TestLiveObservableCoefficients:
         expected = 0.6328125 * (1.0 - np.sin(0.9))
         value = run()
         (gradient,) = torch.autograd.grad(value, weights)
-        np.testing.assert_allclose(float(value), expected, atol=ATOL_SCALAR_COMPARISON, rtol=RTOL_SCALAR_COMPARISON)
+        np.testing.assert_allclose(
+            float(value.detach()), expected, atol=ATOL_SCALAR_COMPARISON, rtol=RTOL_SCALAR_COMPARISON
+        )
         np.testing.assert_allclose(
             float(gradient[0]), 2.0 * expected / -1.5, atol=ATOL_SCALAR_COMPARISON, rtol=RTOL_SCALAR_COMPARISON
         )

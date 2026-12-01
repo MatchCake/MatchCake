@@ -7,6 +7,8 @@ from matchcake.operations import SingleParticleTransitionMatrixOperation
 from matchcake.operations.matchgate_operation import MatchgateOperation
 from matchcake.utils import PAULI_X, PAULI_Z, torch_utils
 
+from ..configs import ATOL_MATRIX_COMPARISON
+
 
 class TestMatchgateOperation:
     @pytest.fixture
@@ -301,3 +303,105 @@ class TestMatchgateOperation:
     def test_shape_with_batch_size(self):
         mgo = MatchgateOperation.random(wires=[0, 1], batch_size=3, seed=0)
         assert mgo.shape == (3, 4, 4)
+
+    def test_matrix_traced_by_autograd_stays_traced(self):
+        weights = np.arange(16, dtype=float).reshape(4, 4)
+
+        def loss(theta):
+            cos, sin = qml.math.cos(theta / 2), qml.math.sin(theta / 2)
+            zero = 0.0 * cos + 0j
+            matrix = qml.math.stack(
+                [
+                    qml.math.stack([cos + 0j, zero, zero, -1j * sin]),
+                    qml.math.stack([zero, cos + 0j, -1j * sin, zero]),
+                    qml.math.stack([zero, -1j * sin, cos + 0j, zero]),
+                    qml.math.stack([-1j * sin, zero, zero, cos + 0j]),
+                ]
+            )
+            operation = MatchgateOperation(matrix, wires=[0, 1])
+            assert not isinstance(operation.matrix(), torch.Tensor)
+            assert operation.data[0] is matrix
+            return qml.math.sum(qml.math.real(operation.matrix()) * weights)
+
+        gradient = qml.grad(loss)(qml.numpy.array(0.7, requires_grad=True))
+
+        np.testing.assert_allclose(gradient, -0.5 * np.sin(0.35) * np.trace(weights), atol=ATOL_MATRIX_COMPARISON)
+
+    def test_matrix_traced_by_autograd_that_is_not_a_matchgate_is_refused(self):
+        def loss(theta):
+            return qml.math.sum(qml.math.real(MatchgateOperation(theta * np.ones((4, 4)), wires=[0, 1]).matrix()))
+
+        with pytest.raises(ValueError, match="matchgate structure"):
+            qml.grad(loss)(qml.numpy.array(0.7, requires_grad=True))
+
+    def test_matrix_parameter_is_not_differentiable_by_a_gradient_transform(self, comp_hh01):
+        assert comp_hh01.grad_method is None
+
+    def test_decomposition_is_the_qubit_unitary_of_the_matrix(self, comp_hh01):
+        (unitary,) = comp_hh01.decomposition()
+
+        assert isinstance(unitary, qml.QubitUnitary)
+        assert unitary.wires == comp_hh01.wires
+        np.testing.assert_allclose(qml.matrix(unitary), comp_hh01.matrix().numpy(), atol=ATOL_MATRIX_COMPARISON)
+
+    def test_matrix_in_another_wire_order(self, fswap01):
+        swap = qml.matrix(qml.SWAP(wires=[0, 1]))
+
+        np.testing.assert_allclose(
+            np.asarray(fswap01.matrix(wire_order=[1, 0])),
+            swap @ fswap01.matrix().numpy() @ swap,
+            atol=ATOL_MATRIX_COMPARISON,
+        )
+
+    @pytest.mark.parametrize("batch_size", [None, 3])
+    def test_outer_and_inner_gate_data(self, batch_size):
+        gate = MatchgateOperation.random(wires=[0, 1], batch_size=batch_size, seed=0)
+        matrix = gate.matrix()
+
+        outer, inner = gate.outer_gate_data, gate.inner_gate_data
+
+        assert outer.shape == inner.shape == ((2, 2) if batch_size is None else (batch_size, 2, 2))
+        torch.testing.assert_close(outer, matrix[..., [0, 3], :][..., [0, 3]])
+        torch.testing.assert_close(inner, matrix[..., [1, 2], :][..., [1, 2]])
+        torch.testing.assert_close(
+            torch.linalg.det(outer), torch.linalg.det(inner), atol=ATOL_MATRIX_COMPARISON, rtol=0
+        )
+
+    def test_compute_decomposition_of_a_matrix(self, comp_hh01):
+        (unitary,) = MatchgateOperation.compute_decomposition(comp_hh01.matrix(), wires=comp_hh01.wires)
+
+        assert isinstance(unitary, qml.QubitUnitary)
+        np.testing.assert_allclose(qml.matrix(unitary), comp_hh01.matrix().numpy(), atol=ATOL_MATRIX_COMPARISON)
+
+    @pytest.mark.parametrize(
+        "make_gate",
+        [
+            lambda: MatchgateOperation(np.eye(4), wires=[0, 1]),
+            lambda: MatchgateOperation(np.eye(4).tolist(), wires=[0, 1]),
+            lambda: MatchgateOperation.from_sub_matrices(PAULI_Z, PAULI_X, wires=[0, 1]),
+            lambda: MatchgateOperation.from_std_params(a=1, w=1, z=1, d=1, wires=[0, 1]),
+            lambda: MatchgateOperation.from_polar_params(r0=1.0, r1=1.0, wires=[0, 1]),
+        ],
+    )
+    def test_constant_matrix_is_kept_as_a_numpy_array(self, make_gate):
+        # a torch constant would make PennyLane take a circuit differentiated by autograd for a torch circuit
+        gate = make_gate()
+
+        assert isinstance(gate.data[0], np.ndarray)
+        assert qml.math.get_interface(gate.data[0]) == "numpy"
+        assert isinstance(gate.matrix(), torch.Tensor)
+        assert gate.matrix().dtype == torch.complex128
+
+    def test_matrix_made_of_torch_tensors_is_kept_as_a_torch_tensor(self):
+        entry = torch.tensor(1.0, dtype=torch.float64, requires_grad=True)
+
+        gate = MatchgateOperation.from_std_params(a=entry, w=1, z=1, d=1, wires=[0, 1])
+        (gradient,) = torch.autograd.grad(torch.real(gate.matrix()).sum(), entry)
+
+        assert isinstance(gate.data[0], torch.Tensor)
+        assert float(gradient) == 1.0
+
+    def test_default_dtype_of_a_constant_matrix(self):
+        gate = MatchgateOperation(np.eye(4), wires=[0, 1], default_dtype=torch.complex64)
+
+        assert gate.matrix().dtype == torch.complex64

@@ -1,9 +1,13 @@
+import copy
+from dataclasses import fields
 from functools import cached_property
 from typing import Any, Optional, Tuple, Union
 
+import numpy as np
 import pennylane as qml
 import torch
 from pennylane.operation import Operation
+from pennylane.ops.functions import bind_new_parameters
 from pennylane.wires import Wires, WiresLike
 
 from ..matchgate_parameter_sets.matchgate_polar_params import MatchgatePolarParams
@@ -17,7 +21,8 @@ from ..utils import (
     make_wires_continuous,
 )
 from ..utils.math import fermionic_operator_matmul
-from ..utils.torch_utils import to_cpu, to_tensor
+from ..utils.operators import stack_nested
+from ..utils.torch_utils import is_traced_outside_torch, to_cpu, to_tensor
 from .single_particle_transition_matrices.single_particle_transition_matrix import (
     SingleParticleTransitionMatrixOperation,
 )
@@ -64,7 +69,7 @@ class MatchgateOperation(Operation):
     """
 
     num_params = 1
-    ndim_params = (2,)
+    ndim_params: Tuple[int, ...] = (2,)
     num_wires = 2
     par_domain = "A"
 
@@ -72,7 +77,9 @@ class MatchgateOperation(Operation):
     # corners and the inner 2x2 block, see the class docstring for the matrix layout).
     MATCHGATE_ZERO_POSITIONS = ((0, 1), (0, 2), (1, 0), (1, 3), (2, 0), (2, 3), (3, 1), (3, 2))
 
-    grad_method = "A"
+    # The parameter of this class is its matrix, which the gradient transforms cannot shift. The gate
+    # classes whose parameters are angles define their own rule, see _init_from_gate_parameters.
+    grad_method: Optional[str] = None
     grad_recipe = None
 
     generator = None
@@ -95,8 +102,7 @@ class MatchgateOperation(Operation):
         **kwargs,
     ) -> "MatchgateOperation":
         std_params = MatchgateStandardParams(a=a, b=b, c=c, d=d, w=w, x=x, y=y, z=z)
-        matrix = std_params.matrix(dtype=dtype, device=device)
-        return MatchgateOperation(matrix, wires=wires, **kwargs)
+        return MatchgateOperation(std_params, wires=wires, default_dtype=dtype, default_device=device, **kwargs)
 
     @classmethod
     def from_sub_matrices(
@@ -110,8 +116,7 @@ class MatchgateOperation(Operation):
         **kwargs,
     ):
         std_params = MatchgateStandardParams.from_sub_matrices(outer_matrix, inner_matrix)
-        matrix = std_params.matrix(dtype=dtype, device=device)
-        return MatchgateOperation(matrix, wires=wires, **kwargs)
+        return MatchgateOperation(std_params, wires=wires, default_dtype=dtype, default_device=device, **kwargs)
 
     @classmethod
     def from_polar_params(
@@ -168,8 +173,7 @@ class MatchgateOperation(Operation):
             theta3=theta3,
             theta4=theta4,
         )
-        matrix = polar_params.matrix(dtype=dtype, device=device)
-        return MatchgateOperation(matrix, wires=wires, **kwargs)
+        return MatchgateOperation(polar_params, wires=wires, default_dtype=dtype, default_device=device, **kwargs)
 
     @classmethod
     def random_params(
@@ -275,6 +279,25 @@ class MatchgateOperation(Operation):
         return params[0]
 
     @staticmethod
+    def _to_matchgate_backend(
+        matrix: TensorLike, default_dtype: torch.dtype, default_device: Optional[torch.device]
+    ) -> TensorLike:
+        """Convert a matrix to a torch tensor, unless it is one or it is traced by another library.
+
+        :param matrix: The matrix of a matchgate.
+        :type matrix: TensorLike
+        :param default_dtype: The dtype of the tensor made from a matrix that is not a torch tensor.
+        :type default_dtype: torch.dtype
+        :param default_device: The device of the tensor made from a matrix that is not a torch tensor.
+        :type default_device: Optional[torch.device]
+        :return: The matrix, as a torch tensor or in the library that traces it.
+        :rtype: TensorLike
+        """
+        if isinstance(matrix, torch.Tensor) or is_traced_outside_torch(matrix):
+            return matrix
+        return to_tensor(matrix, dtype=default_dtype, device=default_device)
+
+    @staticmethod
     def compute_decomposition(
         *params: TensorLike,
         wires: Optional[WiresLike] = None,
@@ -286,8 +309,8 @@ class MatchgateOperation(Operation):
         is_matchgate = False
         if len(params) == 1 and isinstance(params[0], MatchgateParams):
             is_matchgate = True
-        elif len(params) == 1 and qml.math.ndim(params[0]) >= 2:
-            shape = qml.math.shape(params[0])
+        elif len(params) == 1 and qml.math.ndim(stack_nested(params[0])) >= 2:
+            shape = qml.math.shape(stack_nested(params[0]))
             if shape[-2:] == (4, 4):
                 is_matchgate = True
         if is_matchgate:
@@ -303,18 +326,22 @@ class MatchgateOperation(Operation):
         **kwargs,
     ):
         if isinstance(matrix, MatchgateParams):
+            is_constant = not any(isinstance(getattr(matrix, field.name), torch.Tensor) for field in fields(matrix))
             matrix = matrix.matrix(dtype=default_dtype, device=default_device)
-        if wires is not None:
-            wires = Wires(wires)
-            assert len(wires) == 2, f"MatchgateOperation requires exactly 2 wires, got {len(wires)}."
-            assert wires[-1] - wires[0] == 1, f"MatchgateOperation requires consecutive wires, got {wires}."
-
-        if qml.math.get_interface(matrix) != "torch":
-            matrix = to_tensor(matrix, dtype=default_dtype, device=default_device)
-        self.draw_label_params = kwargs.get("draw_label_params", None)
-        self.kwargs = kwargs
-        super().__init__(matrix, wires=wires)
-        self._check_is_matchgate()
+            if is_constant and isinstance(matrix, torch.Tensor):
+                matrix = matrix.detach().cpu().numpy()
+        elif not isinstance(matrix, torch.Tensor) and not is_traced_outside_torch(matrix):
+            matrix = np.asarray(matrix)
+        # A matrix that is not made of torch tensors is kept as a numpy array, and converted to torch
+        # where it is read, see matrix(). A constant gate stored as a torch tensor would make PennyLane
+        # take a circuit differentiated by another library, such as autograd, for a torch circuit.
+        self._init_from_gate_parameters(
+            matrix,
+            wires=wires,
+            default_dtype=default_dtype,
+            default_device=default_device,
+            **kwargs,
+        )
 
     def __matmul__(self, other) -> Union["MatchgateOperation", SingleParticleTransitionMatrixOperation]:
         if isinstance(other, SingleParticleTransitionMatrixOperation):
@@ -338,6 +365,43 @@ class MatchgateOperation(Operation):
             wires=self.wires,
             **self.hyperparameters,
         )
+
+    def matrix(self, wire_order: Optional[WiresLike] = None) -> Any:
+        """Return the matrix of the matchgate, computed from its parameters when first asked for.
+
+        The matrix is a torch tensor, unless the parameters are traced by another library, such as
+        autograd, in which case it stays in that library. The matrix of a gate defined by a formula is
+        cast to the default dtype of the gate.
+
+        :param wire_order: The order of the wires of the returned matrix. Defaults to the wires of the gate.
+        :type wire_order: Optional[WiresLike]
+        :return: The matrix, shape (..., 4, 4).
+        :rtype: Any
+        """
+        cached = self.__dict__.get("_matrix_cache")
+        if cached is None or cached[0] is not self.data:
+            matrix: Any = self.compute_matrix(*self.data, **self.hyperparameters)
+            default_dtype = self.__dict__.get("_default_dtype", torch.complex128)
+            default_device = self.__dict__.get("_default_device", None)
+            matrix = self._to_matchgate_backend(matrix, default_dtype, default_device)
+            has_formula = type(self).compute_matrix is not MatchgateOperation.compute_matrix
+            if has_formula and isinstance(matrix, torch.Tensor):
+                matrix = matrix.to(dtype=default_dtype, device=default_device or matrix.device)
+            cached = (self.data, matrix)
+            self.__dict__["_matrix_cache"] = cached
+        if wire_order is None or Wires(wire_order) == self.wires:
+            return cached[1]
+        return qml.math.expand_matrix(cached[1], wires=self.wires, wire_order=wire_order)
+
+    def decomposition(self) -> list:
+        """Decompose this operation into the qubit unitary of its matrix.
+
+        The matrix is the one of :meth:`matrix`, which a gate class computes from its angles.
+
+        :return: A single ``QubitUnitary``, queued when a recording is active.
+        :rtype: list
+        """
+        return [qml.QubitUnitary(self.matrix(), wires=self.wires)]
 
     def to_sptm_operation(self) -> SingleParticleTransitionMatrixOperation:
         return SingleParticleTransitionMatrixOperation(
@@ -379,33 +443,65 @@ class MatchgateOperation(Operation):
         op_label = base_label or self.__class__.__name__
         return f"{op_label}({self.draw_label_params})"
 
-    def _check_m_m_dagger_constraint(self) -> bool:
-        with torch.no_grad():
-            m_m_dagger = torch.einsum("...ij,...kj->...ik", self.matrix(), torch.conj(self.matrix()))
-            expected_zero = to_cpu(m_m_dagger, dtype=torch.complex128) - torch.eye(4, dtype=torch.complex128)
-            check = torch.allclose(expected_zero, torch.zeros_like(expected_zero), atol=1e-5)
+    def _init_from_gate_parameters(
+        self,
+        *params: TensorLike,
+        wires: Optional[WiresLike] = None,
+        default_dtype: torch.dtype = torch.complex128,
+        default_device: Optional[torch.device] = None,
+        **kwargs,
+    ) -> None:
+        """Initialize a matchgate from the parameters its matrix is computed from.
+
+        The parameters are the data of the operation, kept as they are given, and the matrix is
+        ``compute_matrix`` of them, see :meth:`matrix`. A gate class defined by a formula gives its
+        angles, one scalar parameter each, so that the gradient transforms shift them one at a time.
+
+        :param params: The parameters of the gate.
+        :type params: TensorLike
+        :param wires: The two consecutive wires the gate acts on.
+        :type wires: Optional[WiresLike]
+        :param default_dtype: The dtype of the matrix, see :meth:`matrix`.
+        :type default_dtype: torch.dtype
+        :param default_device: The device of a matrix that is not computed from torch tensors.
+        :type default_device: Optional[torch.device]
+        :param kwargs: Additional keyword arguments, kept in ``kwargs``.
+        :raises ValueError: If the matrix is not a matchgate.
+        """
+        if wires is not None:
+            wires = Wires(wires)
+            assert len(wires) == 2, f"MatchgateOperation requires exactly 2 wires, got {len(wires)}."
+            assert wires[-1] - wires[0] == 1, f"MatchgateOperation requires consecutive wires, got {wires}."
+        self._default_dtype = default_dtype
+        self._default_device = default_device
+        self.draw_label_params = kwargs.get("draw_label_params", None)
+        self.kwargs = kwargs
+        Operation.__init__(self, *params, wires=wires)
+        self._check_is_matchgate()
+
+    def _check_m_m_dagger_constraint(self, matrix: torch.Tensor) -> bool:
+        m_m_dagger = torch.einsum("...ij,...kj->...ik", matrix, torch.conj(matrix))
+        expected_zero = m_m_dagger - torch.eye(4, dtype=torch.complex128)
+        check = torch.allclose(expected_zero, torch.zeros_like(expected_zero), atol=1e-5)
         if not check:
             raise ValueError(
                 rf"The matchgate does not satisfy the M M^\dagger constraint. Expected zeros. Got {expected_zero}"
             )
         return check
 
-    def _check_m_dagger_m_constraint(self) -> bool:
-        with torch.no_grad():
-            m_dagger_m = torch.einsum("...ji,...jk->...ik", torch.conj(self.matrix()), self.matrix())
-            expected_zero = to_cpu(m_dagger_m, dtype=torch.complex128) - torch.eye(4, dtype=torch.complex128)
-            check = torch.allclose(expected_zero, torch.zeros_like(expected_zero), atol=1e-5)
+    def _check_m_dagger_m_constraint(self, matrix: torch.Tensor) -> bool:
+        m_dagger_m = torch.einsum("...ji,...jk->...ik", torch.conj(matrix), matrix)
+        expected_zero = m_dagger_m - torch.eye(4, dtype=torch.complex128)
+        check = torch.allclose(expected_zero, torch.zeros_like(expected_zero), atol=1e-5)
         if not check:
             raise ValueError(
                 rf"The matchgate does not satisfy the M^\dagger M constraint. Expected zeros. Got {expected_zero}"
             )
         return check
 
-    def _check_structure_constraint(self) -> bool:
-        with torch.no_grad():
-            matrix = to_cpu(self.matrix(), dtype=torch.complex128)
-            off_structure = torch.stack([matrix[..., r, c] for r, c in self.MATCHGATE_ZERO_POSITIONS], dim=-1)
-            check = torch.allclose(off_structure, torch.zeros_like(off_structure), atol=1e-5)
+    def _check_structure_constraint(self, matrix: torch.Tensor) -> bool:
+        off_structure = torch.stack([matrix[..., r, c] for r, c in self.MATCHGATE_ZERO_POSITIONS], dim=-1)
+        check = torch.allclose(off_structure, torch.zeros_like(off_structure), atol=1e-5)
         if not check:
             raise ValueError(
                 rf"The matrix does not have the matchgate structure. Expected zeros outside the "
@@ -413,11 +509,10 @@ class MatchgateOperation(Operation):
             )
         return check
 
-    def _check_det_constraint(self) -> bool:
-        with torch.no_grad():
-            outer_determinant = torch.linalg.det(self.outer_gate_data)
-            inner_determinant = torch.linalg.det(self.inner_gate_data)
-            check = qml.math.allclose(outer_determinant, inner_determinant, atol=1e-5)
+    def _check_det_constraint(self, matrix: torch.Tensor) -> bool:
+        outer_determinant = matrix[..., 0, 0] * matrix[..., 3, 3] - matrix[..., 0, 3] * matrix[..., 3, 0]
+        inner_determinant = matrix[..., 1, 1] * matrix[..., 2, 2] - matrix[..., 1, 2] * matrix[..., 2, 1]
+        check = qml.math.allclose(outer_determinant, inner_determinant, atol=1e-5)
         if not check:
             raise ValueError(
                 rf"The matchgate does not satisfy the determinant constraint. "
@@ -426,10 +521,19 @@ class MatchgateOperation(Operation):
         return check
 
     def _check_is_matchgate(self):
-        self._check_structure_constraint()
-        self._check_m_m_dagger_constraint()
-        self._check_m_dagger_m_constraint()  # pragma: no cover
-        self._check_det_constraint()
+        """Raise if the matrix is not a matchgate.
+
+        The values of a matrix traced by another library, such as autograd, are checked.
+        """
+        matrix = self.matrix()
+        if not isinstance(matrix, torch.Tensor):
+            matrix = qml.math.unwrap(matrix)
+        with torch.no_grad():
+            matrix = to_cpu(matrix, dtype=torch.complex128)
+            self._check_structure_constraint(matrix)
+            self._check_m_m_dagger_constraint(matrix)
+            self._check_m_dagger_m_constraint(matrix)  # pragma: no cover
+            self._check_det_constraint(matrix)
 
     @cached_property
     def single_particle_transition_matrix(self):
@@ -565,16 +669,12 @@ class MatchgateOperation(Operation):
         return self.matrix().device
 
 
-import copy as _copy  # noqa: E402
-
-from pennylane.ops.functions import bind_new_parameters as _bind_new_parameters  # noqa: E402
-
-
-@_bind_new_parameters.register(MatchgateOperation)
+@bind_new_parameters.register(MatchgateOperation)
 def _bind_new_parameters_matchgate(op, params):
     """Reconstruct a MatchgateOperation with updated parameters without using __new__ redirection."""
-    new_op = _copy.copy(op)
+    new_op = copy.copy(op)
     new_op.__dict__.pop("batch_size", None)
     new_op.__dict__.pop("single_particle_transition_matrix", None)
+    new_op.__dict__.pop("_matrix_cache", None)
     new_op.data = tuple(params)
     return new_op

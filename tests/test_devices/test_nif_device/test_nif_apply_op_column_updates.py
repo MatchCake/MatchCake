@@ -454,6 +454,8 @@ class TestNIFApplyOpColumnUpdates:
         circuit = CIRCUITS[circuit_name]
         params_shape = (len(circuit), 2) if batch_size is None else (len(circuit), batch_size, 2)
         params = torch.from_numpy(rng.uniform(-np.pi, np.pi, size=params_shape)).requires_grad_()
+        # one random projection per read keeps every entry of the matrices in the check with one backward pass per read
+        weights = torch.from_numpy(rng.normal(size=(2 * N_WIRES, 2 * N_WIRES)))
 
         def global_sptm_matrix(params_input: torch.Tensor) -> torch.Tensor:
             device = NonInteractingFermionicDevice(wires=N_WIRES, contraction_strategy=contraction_strategy)
@@ -468,7 +470,7 @@ class TestNIFApplyOpColumnUpdates:
             for operation in operations:
                 device.apply([operation])
                 read_matrices.append(device.global_sptm.sptm_matrix())
-            return torch.stack([torch.broadcast_to(matrix, read_matrices[-1].shape) for matrix in read_matrices])
+            return torch.stack([(matrix * weights).sum(dim=(-2, -1)) for matrix in read_matrices])
 
         assert torch.autograd.gradcheck(
             global_sptm_matrix,

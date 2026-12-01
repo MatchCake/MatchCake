@@ -49,10 +49,7 @@ class MAngleEmbedding(Operation):
         rotations = hyperparameters.get("rotations", [ROT["X"]])
 
         return [
-            rot(
-                qml.math.stack([p0, p1], axis=-1),
-                wires=[wires[2 * i], wires[2 * i + 1]],
-            )
+            rot(p0, p1, wires=[wires[2 * i], wires[2 * i + 1]])
             for i, (p0, p1) in enumerate(zip(params[0::2], params[1::2]))
             for rot in rotations
         ]
@@ -164,7 +161,8 @@ class MAngleEmbeddings(Operation):
         rotations = hyperparameters.get("rotations", [ROT["X"]])
         return [
             rot(
-                params=qml.math.stack([p0, p1], axis=-1),
+                p0,
+                p1,
                 wires=[
                     MAngleEmbeddings._get_w0_from_idx(i, wires),
                     MAngleEmbeddings._get_w1_from_idx(i, wires),

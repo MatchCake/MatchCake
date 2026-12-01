@@ -8,7 +8,7 @@ from pennylane.wires import Wires, WiresLike
 
 from ...typing import TensorLike
 from ...utils.covariance_matrix_toolbox import CovarianceMatrixToolbox
-from ...utils.torch_utils import infer_complex_dtype, infer_real_dtype, torch_dtype_name
+from ...utils.torch_utils import cast_keeping_trace, infer_complex_dtype, infer_real_dtype, torch_dtype_name
 from .gaussian_state_prep_base import GaussianStatePrepBase
 
 
@@ -124,7 +124,7 @@ class ProductState(GaussianStatePrepBase):
         is_complex = torch.is_complex(state) if isinstance(state, torch.Tensor) else qml.math.iscomplexobj(state)
         if not is_complex:
             c_dtype_name = torch_dtype_name(infer_complex_dtype(state))
-            state = qml.math.cast(state, dtype=c_dtype_name)
+            state = cast_keeping_trace(state, c_dtype_name)
 
         if validate_norm:
             # Per-qubit norms: sum over the trailing (alpha, beta) axis.

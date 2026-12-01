@@ -3,6 +3,7 @@ from typing import Any, Iterable, List, Literal, Optional, Tuple
 
 import numpy as np
 import pennylane as qml
+import torch
 
 from ..constants import (
     _CIRCUIT_MATMUL_DIRECTION,
@@ -37,6 +38,25 @@ def complex_dtype_name_like(reference: TensorLike) -> str:
     return _COMPLEX_DTYPE_NAME_BY_PRECISION.get(name, "complex128")
 
 
+def _leave_torch_for(tensor: Any, like: Any) -> Any:
+    """Turn a torch tensor into a numpy array when it is converted to another library.
+
+    The array libraries built on numpy ask a torch tensor for an array with a ``copy`` keyword it does
+    not accept, which NumPy 2 reports as deprecated. A tensor that requires a gradient cannot be turned
+    into an array, so it raises instead of silently losing its gradient.
+
+    :param tensor: The value to convert.
+    :type tensor: Any
+    :param like: The value whose library is the target of the conversion.
+    :type like: Any
+    :return: A numpy array for a torch tensor converted to another library, the value itself otherwise.
+    :rtype: Any
+    """
+    if isinstance(tensor, torch.Tensor) and not isinstance(like, torch.Tensor):
+        return tensor.resolve_conj().resolve_neg().cpu().numpy()
+    return tensor
+
+
 def convert_and_cast_like(tensor1, tensor2):
     r"""
     Convert and cast the tensor1 to the same type as tensor2.
@@ -50,7 +70,7 @@ def convert_and_cast_like(tensor1, tensor2):
     """
     import warnings
 
-    new_tensor1 = qml.math.convert_like(tensor1, tensor2)
+    new_tensor1 = qml.math.convert_like(_leave_torch_for(tensor1, tensor2), tensor2)
     with warnings.catch_warnings():
         warnings.filterwarnings("ignore")
         if not qml.math.any(qml.math.iscomplex(new_tensor1)):
@@ -77,7 +97,7 @@ def convert_like_and_cast_to(tensor, like, dtype=None):
 
     :return: Converted and casted tensor.
     """
-    new_tensor = qml.math.convert_like(tensor, like)
+    new_tensor = qml.math.convert_like(_leave_torch_for(tensor, like), like)
     if dtype is not None:
         new_tensor = qml.math.cast(new_tensor, dtype)
     return new_tensor

@@ -55,12 +55,142 @@ class TestSptmLazyGates:
         angles = ANGLES.copy()
         gate = ROTATIONS[gate_name](angles, wires=[0, 1])
 
-        assert gate.num_params == 1
-        assert len(gate.data) == 1
-        np.testing.assert_array_equal(gate.data[0], angles)
-        np.testing.assert_array_equal(gate.parameters[0], angles)
+        assert gate.num_params == 2
+        assert gate.ndim_params == (0, 0)
+        assert len(gate.data) == 2
+        assert gate._params is angles
+        np.testing.assert_array_equal(np.stack(gate.data), angles)
+        np.testing.assert_array_equal(np.stack(gate.parameters), angles)
         gate.sptm_matrix()
-        np.testing.assert_array_equal(gate.data[0], angles)
+        np.testing.assert_array_equal(np.stack(gate.data), angles)
+
+    def test_angles_given_one_by_one_are_the_data(self, gate_name: str):
+        theta, phi = torch.tensor(ANGLES[0], requires_grad=True), torch.tensor(ANGLES[1])
+        gate = ROTATIONS[gate_name](theta, phi, wires=[0, 1])
+
+        assert gate.data[0] is theta and gate.data[1] is phi
+        assert gate._stored_matrix is None
+        assert [qml.math.requires_grad(angle) for angle in gate.data] == [True, False]
+        torch.testing.assert_close(gate._params, torch.stack([theta, phi]))
+        np.testing.assert_allclose(
+            self._to_numpy(gate.sptm_matrix()),
+            ROTATIONS[gate_name].compute_sptm(ANGLES),
+            atol=ATOL_MATRIX_COMPARISON,
+            rtol=RTOL_MATRIX_COMPARISON,
+        )
+
+    @pytest.mark.parametrize(
+        "make_gate",
+        [
+            lambda gate_class: gate_class(ANGLES.copy(), [0, 1]),
+            lambda gate_class: gate_class(ANGLES[0], ANGLES[1], [0, 1]),
+            lambda gate_class: gate_class(ANGLES[0], ANGLES[1], wires=[0, 1]),
+            lambda gate_class: gate_class(params=ANGLES.copy(), wires=[0, 1]),
+            lambda gate_class: gate_class([ANGLES[0], ANGLES[1]], wires=[0, 1]),
+            lambda gate_class: gate_class([torch.tensor(ANGLES[0]), torch.tensor(ANGLES[1])], wires=[0, 1]),
+        ],
+    )
+    def test_every_form_of_the_arguments_gives_the_same_gate(self, gate_name: str, make_gate):
+        gate = make_gate(ROTATIONS[gate_name])
+
+        assert gate.wires == qml.wires.Wires([0, 1])
+        assert len(gate.data) == 2
+        np.testing.assert_allclose(
+            self._to_numpy(gate.sptm_matrix()),
+            ROTATIONS[gate_name].compute_sptm(ANGLES),
+            atol=ATOL_MATRIX_COMPARISON,
+            rtol=RTOL_MATRIX_COMPARISON,
+        )
+
+    def test_an_angle_without_batch_is_broadcast_to_the_batch_of_the_other(
+        self, gate_name: str, rng: np.random.Generator
+    ):
+        thetas = rng.uniform(0.1, 3.0, size=BATCH_SIZE)
+        gate = ROTATIONS[gate_name](thetas, ANGLES[1], wires=[0, 1])
+        expected = ROTATIONS[gate_name].compute_sptm(np.stack([thetas, np.full(BATCH_SIZE, ANGLES[1])], axis=-1))
+
+        assert gate.batch_size == BATCH_SIZE
+        assert qml.math.shape(gate._params) == (BATCH_SIZE, 2)
+        np.testing.assert_allclose(
+            gate.sptm_matrix(), expected, atol=ATOL_MATRIX_COMPARISON, rtol=RTOL_MATRIX_COMPARISON
+        )
+
+    @pytest.mark.parametrize(
+        "arguments, message",
+        [
+            ((np.array([0.1, 0.2, 0.3]),), "Invalid number of parameters: 3"),
+            ((np.array(0.1),), "Invalid number of parameters: 1"),
+            ((np.zeros((2, 2, 2)),), "Invalid shape for the parameters"),
+            ((np.zeros((2, 2)), 0.1), "Invalid shape for the parameters"),
+            ((0.1, 0.2, 0.3), "Expected one array of 2 angles or 2 angles"),
+            ((), "Expected one array of 2 angles or 2 angles"),
+        ],
+    )
+    def test_arguments_that_are_not_two_angles_are_refused(self, gate_name: str, arguments, message):
+        with pytest.raises(ValueError, match=message):
+            ROTATIONS[gate_name](*arguments, wires=[0, 1])
+
+    def test_angles_must_be_given(self, gate_name: str):
+        gate = ROTATIONS[gate_name](ANGLES.copy(), wires=[0, 1])
+
+        with pytest.raises(ValueError, match="Invalid number of parameters: 0"):
+            gate._init_from_params(None, None, wires=[0, 1])
+
+    def test_angles_given_one_by_one_are_clipped_together(self, gate_name: str):
+        gate_class = ROTATIONS[gate_name]
+        angles = np.array([np.pi + 0.1, np.pi - 0.2])
+
+        gate = gate_class(angles[0], angles[1], wires=[0, 1], clip_angles=True)
+        expected = gate_class(angles.copy(), wires=[0, 1], clip_angles=True)
+
+        np.testing.assert_allclose(
+            np.stack(gate.data), np.stack(expected.data), atol=ATOL_MATRIX_COMPARISON, rtol=RTOL_MATRIX_COMPARISON
+        )
+        np.testing.assert_allclose(
+            np.stack(gate.data),
+            gate_class.clip_angles(angles),
+            atol=ATOL_MATRIX_COMPARISON,
+            rtol=RTOL_MATRIX_COMPARISON,
+        )
+
+    def test_replaced_data_gives_the_gate_of_the_new_angles(self, gate_name: str):
+        gate = ROTATIONS[gate_name](ANGLES.copy(), wires=[0, 1])
+        gate.sptm_matrix()
+
+        gate.data = (OTHER_ANGLES[0], OTHER_ANGLES[1])
+
+        np.testing.assert_allclose(
+            gate.sptm_matrix(),
+            ROTATIONS[gate_name].compute_sptm(OTHER_ANGLES),
+            atol=ATOL_MATRIX_COMPARISON,
+            rtol=RTOL_MATRIX_COMPARISON,
+        )
+        np.testing.assert_array_equal(gate._params, OTHER_ANGLES)
+
+    def test_the_angles_are_shifted_one_at_a_time(self, gate_name: str):
+        gate = ROTATIONS[gate_name](ANGLES.copy(), wires=[0, 1])
+
+        assert gate.grad_method == "A"
+        assert gate.parameter_frequencies == [(0.5, 1.0), (0.5, 1.0)]
+        assert SingleParticleTransitionMatrixOperation(np.eye(4), wires=[0, 1]).grad_method is None
+
+    @pytest.mark.parametrize("angle_index", [0, 1])
+    def test_frequencies_are_those_of_the_qubit_unitary(self, gate_name: str, angle_index: int):
+        # the gate is periodic in each angle with the frequencies 1/2 and 1 only
+        shifts = np.linspace(0, 4 * np.pi, 9)[:-1]
+        unitaries = []
+        for shift in shifts:
+            angles = ANGLES.copy()
+            angles[angle_index] += shift
+            unitaries.append(np.asarray(MATCHGATES[gate_name](angles, wires=[0, 1]).matrix()))
+        # the expectation value of an observable has the differences of the frequencies of the unitary
+        observable = np.diag([1.0, 2.0, -0.5, 0.3])
+        state = np.array([0.5, 0.5j, -0.5, 0.5])
+        values = [np.real(np.conj(unitary @ state) @ observable @ (unitary @ state)) for unitary in unitaries]
+        spectrum = np.abs(np.fft.rfft(values)) / len(values)
+
+        # the sample covers two periods of the frequency 1/2: the frequency k/2 is the bin k
+        assert np.all(spectrum[3:] < ATOL_MATRIX_COMPARISON)
 
     def test_matrix_is_computed_once(self, gate_name: str, monkeypatch: pytest.MonkeyPatch):
         gate_class = ROTATIONS[gate_name]
@@ -184,7 +314,7 @@ class TestSptmLazyGates:
         assert duplicate is not gate
         assert duplicate.wires == gate.wires
         assert (duplicate._stored_matrix is None) == (not computed_before_copy)
-        np.testing.assert_array_equal(duplicate.data[0], ANGLES)
+        np.testing.assert_array_equal(np.stack(duplicate.data), ANGLES)
         np.testing.assert_allclose(
             duplicate.sptm_matrix(),
             ROTATIONS[gate_name].compute_sptm(ANGLES),
@@ -285,12 +415,12 @@ class TestSptmLazyGates:
         gate = gate_class(ANGLES.copy(), wires=[2, 3])
         gate.sptm_matrix()
 
-        bound = qml.ops.functions.bind_new_parameters(gate, [OTHER_ANGLES.copy()])
+        bound = qml.ops.functions.bind_new_parameters(gate, list(OTHER_ANGLES))
 
         assert type(bound) is gate_class
         assert bound.wires == gate.wires
         assert bound.hyperparameters == gate.hyperparameters
-        np.testing.assert_array_equal(bound.data[0], OTHER_ANGLES)
+        np.testing.assert_array_equal(np.stack(bound.data), OTHER_ANGLES)
         np.testing.assert_allclose(
             bound.sptm_matrix(),
             gate_class.compute_sptm(OTHER_ANGLES),
@@ -363,7 +493,7 @@ class TestSptmLazyGates:
         (expected,) = torch.autograd.grad((ROTATIONS[gate_name].compute_sptm(angles) * weights).sum(), angles)
 
         assert isinstance(matrix, torch.Tensor)
-        assert gate.data[0] is angles
+        assert gate._params is angles
         torch.testing.assert_close(gradient, expected, atol=ATOL_MATRIX_COMPARISON, rtol=RTOL_MATRIX_COMPARISON)
         assert bool(torch.any(gradient != 0))
 

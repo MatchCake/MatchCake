@@ -1,4 +1,5 @@
 import itertools
+import warnings
 from typing import Any, Callable, Sequence
 from unittest import mock
 
@@ -927,11 +928,14 @@ class TestPauliDecomposition:
         )
 
     def test_a_numpy_scale_over_a_torch_coefficient_is_multiplied(self) -> None:
-        observable = qml.Hamiltonian(
-            [pnp.array(0.7, requires_grad=False)],
-            [qml.s_prod(torch.tensor(0.5, dtype=torch.float64), qml.Z(0)) + qml.X(1) @ qml.X(2)],
-        )
-        coefficients, _ = live_pauli_terms(observable)
+        with warnings.catch_warnings():
+            # PennyLane says so itself when the autograd scale meets the torch coefficient
+            warnings.filterwarnings("ignore", "Contains tensors of types", UserWarning)
+            observable = qml.Hamiltonian(
+                [pnp.array(0.7, requires_grad=False)],
+                [qml.s_prod(torch.tensor(0.5, dtype=torch.float64), qml.Z(0)) + qml.X(1) @ qml.X(2)],
+            )
+            coefficients, _ = live_pauli_terms(observable)
         np.testing.assert_allclose(
             coefficients.numpy(), [0.35, 0.7], atol=ATOL_SCALAR_COMPARISON, rtol=RTOL_SCALAR_COMPARISON
         )

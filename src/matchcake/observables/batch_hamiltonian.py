@@ -1,4 +1,8 @@
+from typing import Sequence
+
 import pennylane as qml
+from pennylane.ops.functions import bind_new_parameters
+from pennylane.typing import TensorLike
 from pennylane.wires import Wires
 
 from matchcake.utils import get_eigvals_on_z_basis
@@ -24,3 +28,28 @@ class BatchHamiltonian(qml.Hamiltonian):
         Use the expectation values and the coefficients of the Hamiltonian to compute the energy.
         """
         return qml.math.einsum("...i,...i->...", self.coeffs, expectation_values)
+
+
+@bind_new_parameters.register(BatchHamiltonian)
+def _bind_new_parameters_batch_hamiltonian(op: BatchHamiltonian, params: Sequence[TensorLike]) -> BatchHamiltonian:
+    """Rebuild a batch Hamiltonian with new parameters, keeping its class.
+
+    The rule of PennyLane for a linear combination returns a plain one, whose expectation value is
+    one number and not one per term.
+
+    :param op: The batch Hamiltonian.
+    :type op: BatchHamiltonian
+    :param params: The new coefficients, each followed by the new parameters of its operator.
+    :type params: Sequence[TensorLike]
+    :return: The batch Hamiltonian with the new parameters.
+    :rtype: BatchHamiltonian
+    """
+    new_coeffs, new_ops = [], []
+    index = 0
+    for term in op.ops:
+        new_coeffs.append(params[index])
+        index += 1
+        n_term_params = len(term.data)
+        new_ops.append(bind_new_parameters(term, params[index : index + n_term_params]) if n_term_params else term)
+        index += n_term_params
+    return type(op)(new_coeffs, new_ops)

@@ -1,6 +1,9 @@
+from typing import List, Tuple
+
 import numpy as np
 import pennylane as qml
 
+from ...utils.operators import split_angle_arguments
 from .single_particle_transition_matrix import SingleParticleTransitionMatrixOperation
 
 
@@ -23,6 +26,9 @@ class SptmCompRzRz(SingleParticleTransitionMatrixOperation):
     EQUAL_ALLOWED_ANGLES = None
 
     HAS_BULK_FORMULA = True
+    num_params = 2
+    ndim_params = (0, 0)
+    grad_method = "A"
 
     @staticmethod
     def compute_sptm(params):
@@ -52,23 +58,32 @@ class SptmCompRzRz(SingleParticleTransitionMatrixOperation):
         rn_gen = np.random.default_rng(seed)
         return rn_gen.uniform(0, 2 * np.pi, params_shape)
 
-    def __init__(self, params, wires=None, **kwargs):
-        params_shape = qml.math.shape(params)
-        if params_shape[-1] != 2:
-            raise ValueError(f"Invalid number of parameters: {params_shape[-1]}. Expected 2.")
+    def __init__(self, *params, wires=None, **kwargs):
+        """Build the gate from its two angles.
 
-        if len(params_shape) > 2:
-            raise ValueError(f"Invalid shape for the parameters: {params_shape}")
-
-        if self.hyperparameters.get("check_angles", self.DEFAULT_CHECK_ANGLES):  # pragma: no cover
-            self.check_angles(params)  # pragma: no cover
-        if self.hyperparameters.get("clip_angles", self.DEFAULT_CLIP_ANGLES):
-            params = self.clip_angles(params)
-
-        self._init_from_params(params, wires=wires, **kwargs)
-        self._given_params = params
+        :param params: The angles, as one array of shape (2,) or (batch, 2), or one by one, each of
+            shape () or (batch,). The wires may follow them.
+        :param wires: The two wires the gate acts on.
+        :param kwargs: Hyperparameters of :class:`SingleParticleTransitionMatrixOperation`.
+        """
+        if not params and "params" in kwargs:
+            params = (kwargs.pop("params"),)
+        params_array, angles, wires = split_angle_arguments(params, wires, self.num_params)
+        self._init_from_params(params_array, angles, wires=wires, **kwargs)
 
     def to_matchgate(self):
         from ..comp_rotations import CompRzRz
 
-        return CompRzRz(params=self._given_params, wires=self.wires)
+        return CompRzRz(self._params, wires=self.wires)
+
+    @property
+    def parameter_frequencies(self) -> List[Tuple[float, float]]:
+        r"""The frequencies of the gate in each of its angles, for the parameter-shift rule.
+
+        Each angle rotates one of the two parity sectors and leaves the other one unchanged, so its
+        generator has the eigenvalues :math:`\pm 1/2` and :math:`0`.
+
+        :return: The frequencies of each angle.
+        :rtype: List[Tuple[float, float]]
+        """
+        return [(0.5, 1.0), (0.5, 1.0)]
