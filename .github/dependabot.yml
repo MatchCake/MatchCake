@@ -2,6 +2,9 @@ version: 2
 updates:
   - package-ecosystem: "uv"
     directory: "/"
+    # Exported from uv.lock by the uv-export pre-commit hook.
+    exclude-paths:
+      - "requirements.txt"
     target-branch: "dev"
     schedule:
       interval: "weekly"
