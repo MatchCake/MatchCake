@@ -39,19 +39,16 @@ class TestNifPreprocessing:
             qml.sum(qml.Hamiltonian([], []), qml.Hamiltonian([], [])),
             qml.Hamiltonian(np.array([0.5]), [-qml.prod(qml.Z(0), qml.Z(1))]),
             qml.Hamiltonian(np.array([1.0]), [qml.Z(0) + qml.X(0)]),
-            (lambda projector: projector - projector)(qml.Projector([0], wires=[0])),
             qml.s_prod(np.float64(2.0), qml.Hamiltonian(np.array([0.5, 0.3]), WORDS)),
             qml.s_prod(torch.tensor(0.5, dtype=torch.float64), qml.Z(0) @ qml.Z(1)),
-            (lambda h: qml.sum(qml.pow(qml.Y(2), 0), h - h))(qml.Hamiltonian([0.5], [qml.X(1)])),
         ],
     )
     def test_an_observable_that_needs_no_rebuild_is_measured_as_it_is(self, observable: qml.operation.Operator) -> None:
         """Anything already read live, or that PennyLane handles through another path, keeps the path it
         took before: plain words; ungrouped Hamiltonians, a ``BatchHamiltonian`` among them, whose terms
         are measured as written and read live by the device; a scalar multiple of a Hamiltonian or of a
-        word, read through the base's own ``terms()``; an observable with no Pauli part; and one that
-        reduces to a multiple of the identity or to nothing once the terms PennyLane drops are dropped
-        (an offset to the splitter)."""
+        word, read through the base's own ``terms()``; a single term the device measures whole; and an
+        observable with no term and no wire."""
         assert live_observable(observable) is observable
 
     @pytest.mark.parametrize(
@@ -542,3 +539,42 @@ class TestNifPreprocessing:
     def test_a_batch_hamiltonian_is_left_to_the_device(self) -> None:
         observable = BatchHamiltonian([0.5, 0.2], [qml.Z(0), qml.Z(1)])
         assert live_observable(observable) is observable
+
+    @pytest.mark.parametrize(
+        "make_observable",
+        [
+            lambda: (lambda projector: projector - projector)(qml.Projector([0], wires=[0])),
+            lambda: qml.Hadamard(1) - qml.Hadamard(1),
+            lambda: qml.dot(torch.tensor([0.5, -0.5], dtype=torch.float64), [qml.Projector([0], wires=[1])] * 2),
+        ],
+    )
+    def test_an_observable_that_cancels_is_rebuilt_as_zero_times_the_identity(
+        self, make_observable: Callable[[], qml.operation.Operator]
+    ) -> None:
+        """Handed over as it is, PennyLane would simplify it and add into the caller's coefficients."""
+        observable = make_observable()
+        rebuilt = live_observable(observable)
+        assert isinstance(rebuilt, qml.ops.SProd) and isinstance(rebuilt.base, qml.Identity)
+        assert rebuilt.scalar == 0.0
+        assert rebuilt.wires == observable.wires
+
+    @pytest.mark.parametrize(
+        "make_observable, expected",
+        [
+            (lambda: (lambda h: qml.sum(qml.pow(qml.Y(2), 0), h - h))(qml.Hamiltonian([0.5], [qml.X(1)])), 1.0),
+            (lambda: 0.3 * (qml.Hadamard(1) @ qml.Hadamard(1)), 0.3),
+            (lambda: qml.Hamiltonian([0.3], [qml.Hadamard(1) @ qml.Hadamard(1)]), 0.3),
+        ],
+    )
+    def test_an_observable_reducing_to_the_identity_is_rebuilt_as_a_multiple_of_it(
+        self, make_observable: Callable[[], qml.operation.Operator], expected: float
+    ) -> None:
+        rebuilt = live_observable(make_observable())
+        assert isinstance(rebuilt, qml.ops.LinearCombination)
+        assert all(isinstance(operator, qml.Identity) for operator in rebuilt.ops)
+        np.testing.assert_allclose(
+            np.sum(qml.math.to_numpy(rebuilt.coeffs)),
+            expected,
+            atol=ATOL_SCALAR_COMPARISON,
+            rtol=RTOL_SCALAR_COMPARISON,
+        )

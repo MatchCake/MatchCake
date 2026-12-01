@@ -107,14 +107,14 @@ class PauliDecomposition:
         return value
 
     @staticmethod
-    def _has_trainable_parameter(operator: Operator) -> bool:
-        """Whether an operator holds a torch parameter that requires a gradient.
+    def _has_torch_parameter(operator: Operator) -> bool:
+        """Whether an operator holds a torch parameter.
 
         :param operator: The operator.
-        :return: ``True`` if one of its parameters is a torch tensor with ``requires_grad``.
+        :return: ``True`` if one of its parameters is a torch tensor.
         :rtype: bool
         """
-        return any(isinstance(parameter, torch.Tensor) and parameter.requires_grad for parameter in operator.data)
+        return any(isinstance(parameter, torch.Tensor) for parameter in operator.data)
 
     @staticmethod
     def _unshared(operator: Operator) -> Operator:
@@ -521,9 +521,10 @@ class PauliDecomposition:
         into a real one. ``Prod.terms()`` is no way around it: it writes into a copy that shares storage
         with coefficients other products still read, which gives wrong values. The term is then
         multiplied out by :meth:`_distributed` instead, and only products of its leaves, which hold no
-        coefficient to add into, are simplified. A term with a trainable torch parameter always takes
-        that path: ``simplify`` copies each coefficient as a new leaf even when nothing repeats, which
-        cuts the gradient without raising.
+        coefficient to add into, are simplified. A term with a torch parameter always takes that path:
+        ``simplify`` copies each coefficient as a new leaf even when nothing repeats, which cuts the
+        gradient without raising, and its copies of a tensor shared by repeated operands, as in
+        ``(x + x) ** 2``, share storage, so adding into one changes the others and the value.
 
         :param operator: The term kept whole.
         :param wires: Wires of the observable, which an identity word acts on.
@@ -533,7 +534,7 @@ class PauliDecomposition:
         :raises TypeError: likewise.
         """
         summands = None
-        if not cls._has_trainable_parameter(operator):
+        if not cls._has_torch_parameter(operator):
             try:
                 summands = cls._summands(cls._unshared(operator).simplify())
             except (RuntimeError, TypeError, qml.operation.TermsUndefinedError):

@@ -1159,3 +1159,31 @@ class TestPauliDecomposition:
         assert getattr(pauli_decomposition_module, name) == getattr(PauliDecomposition, name)
         assert getattr(utils, name) == getattr(PauliDecomposition, name)
         assert utils.PauliDecomposition is PauliDecomposition
+
+    @pytest.mark.parametrize(
+        "build, scale",
+        [
+            (lambda x: (x + x) ** 2, 4.0),
+            (lambda x: (x - x) ** 2, 0.0),
+            (lambda x: qml.prod(x + x, x + x), 4.0),
+        ],
+    )
+    def test_a_torch_weight_shared_by_repeated_operands_is_not_added_into(self, build: Callable, scale: float) -> None:
+        """PennyLane's ``simplify`` copies the weight of each operand into tensors that share storage,
+        so that adding the repeated terms into one changes the others."""
+        weight = torch.tensor(0.25, dtype=torch.float64)
+        hermitian = np.array([[0.9, 0.4], [0.4, 0.7]])
+        part = qml.s_prod(weight, qml.Projector([0], wires=[2]) + qml.Hermitian(hermitian, wires=[1]))
+        coefficients, operators = live_pauli_terms(build(part), keep_non_pauli=True)
+        actual = sum(
+            (
+                self.scalar_value(value) * qml.matrix(operator, wire_order=WIRES)
+                for value, operator in zip(coefficients, operators)
+            ),
+            np.zeros((8, 8), dtype=complex),
+        )
+        dense = 0.25 * (np.kron(np.eye(4), np.diag([1.0, 0.0])) + np.kron(np.kron(np.eye(2), hermitian), np.eye(2)))
+        np.testing.assert_allclose(
+            actual, scale * dense @ dense, atol=ATOL_MATRIX_COMPARISON, rtol=RTOL_MATRIX_COMPARISON
+        )
+        assert float(weight) == 0.25
