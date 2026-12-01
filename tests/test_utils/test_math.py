@@ -167,6 +167,40 @@ class TestMath:
             rtol=RTOL_APPROX_COMPARISON,
         )
 
+    def test_convert_and_cast_like_keeps_the_imaginary_gradient_of_a_real_valued_complex_tensor(self):
+        source = torch.tensor([1.0, -2.0], dtype=torch.complex128, requires_grad=True)
+        weight = 0.7 - 0.4j
+        out = utils.math.convert_and_cast_like(source, torch.zeros(2, dtype=torch.complex128))
+        (gradient,) = torch.autograd.grad(torch.real(weight * out).sum(), [source])
+        torch.testing.assert_close(
+            gradient,
+            torch.full_like(source, np.conj(weight)),
+            atol=ATOL_SCALAR_COMPARISON,
+            rtol=RTOL_SCALAR_COMPARISON,
+        )
+
+    @pytest.mark.parametrize("source_dtype", [torch.complex64, torch.complex128])
+    @pytest.mark.parametrize("target_dtype", [torch.complex64, torch.complex128])
+    def test_convert_and_cast_like_real_valued_complex_tensor_to_complex(self, source_dtype, target_dtype):
+        source = torch.tensor([1.0, -2.0], dtype=source_dtype)
+        out = utils.math.convert_and_cast_like(source, torch.zeros(2, dtype=target_dtype))
+        assert out.dtype == target_dtype
+        torch.testing.assert_close(
+            out, source.to(target_dtype), atol=ATOL_SCALAR_COMPARISON, rtol=RTOL_SCALAR_COMPARISON
+        )
+
+    @pytest.mark.parametrize("imaginary_part", [0.0, 3.0])
+    @pytest.mark.parametrize(
+        "target",
+        [np.zeros(2), torch.zeros(2, dtype=torch.float64), np.zeros(2, dtype=np.int64), 1.0],
+        ids=["numpy", "torch", "numpy-int", "python-float"],
+    )
+    def test_convert_and_cast_like_complex_tensor_to_real_keeps_the_real_part(self, imaginary_part, target):
+        source = np.array([1.0, -2.0]) + 1j * imaginary_part
+        out = utils.math.convert_and_cast_like(source, target)
+        assert "complex" not in qml.math.get_dtype_name(out)
+        np.testing.assert_allclose(np.asarray(out), source.real, atol=ATOL_SCALAR_COMPARISON)
+
     def test_convert_like_and_cast_to(self):
         source = np.random.uniform(-10, 10, (4, 3)).astype(np.float32)
         target = torch.from_numpy(source).to(dtype=torch.float64)

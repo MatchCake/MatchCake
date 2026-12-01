@@ -73,13 +73,13 @@ def convert_and_cast_like(tensor1, tensor2):
     new_tensor1 = qml.math.convert_like(_leave_torch_for(tensor1, tensor2), tensor2)
     with warnings.catch_warnings():
         warnings.filterwarnings("ignore")
-        if not qml.math.any(qml.math.iscomplex(new_tensor1)):
-            new_tensor1 = qml.math.real(new_tensor1)
+        # The real part is taken from the dtypes alone, never from the values: a complex tensor cast
+        # to a complex reference keeps its imaginary part in the autograd graph even when it is zero.
         if (
             "complex" in qml.math.get_dtype_name(new_tensor1).lower()
             and "complex" not in qml.math.get_dtype_name(tensor2).lower()
         ):
-            new_tensor1 = qml.math.real(new_tensor1)  # pragma: no cover
+            new_tensor1 = qml.math.real(new_tensor1)
         new_tensor1 = qml.math.cast_like(new_tensor1, tensor2)
     return new_tensor1
 
