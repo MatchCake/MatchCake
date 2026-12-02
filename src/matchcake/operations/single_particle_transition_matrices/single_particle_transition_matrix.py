@@ -174,6 +174,8 @@ class SingleParticleTransitionMatrixOperation(Operation):
         negative eigenvalue (an exact :math:`-1`, or a :math:`-1` pair split by rounding), where it is
         complex and not a valid generator. Those are computed with :meth:`_real_logm_from_schur`,
         which is not differentiable, and are replaced by the identity before calling :func:`logm`.
+        That call skips the spectrum check of :func:`logm`, whose eigendecomposition would repeat the
+        one done here to find the real negative eigenvalues.
 
         :param matrix: The SPTM(s), shape (..., 2n, 2n).
         :type matrix: TensorLike
@@ -190,10 +192,10 @@ class SingleParticleTransitionMatrixOperation(Operation):
             ]
         )
         if not np.any(needs_schur):
-            return logm(matrix)
+            return logm(matrix, check_spectrum=False)
         mask = qml.math.real(convert_and_cast_like(needs_schur.reshape(*shape[:-2], 1, 1), matrix)) > 0
         identity = convert_and_cast_like(np.eye(shape[-1]), matrix)
-        log_matrix = logm(qml.math.where(mask, identity, matrix))
+        log_matrix = logm(qml.math.where(mask, identity, matrix), check_spectrum=False)
         replacement = np.zeros((len(numpy_batch), *shape[-2:]))
         for batch_index in np.flatnonzero(needs_schur):
             replacement[batch_index] = SingleParticleTransitionMatrixOperation._real_logm_from_schur(
