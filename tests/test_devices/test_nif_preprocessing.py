@@ -8,6 +8,7 @@ from pennylane import numpy as pnp
 
 from matchcake import BatchHamiltonian, utils
 from matchcake.devices.nif_preprocessing import (
+    _copied_coefficients,
     _in_working_precision,
     _restored,
     live_observable,
@@ -578,3 +579,46 @@ class TestNifPreprocessing:
             atol=ATOL_SCALAR_COMPARISON,
             rtol=RTOL_SCALAR_COMPARISON,
         )
+
+    @pytest.mark.parametrize(
+        "make_observable",
+        [
+            lambda: qml.Hamiltonian(pnp.array([0.5, 0.3]), [qml.Z(0), qml.Identity(1)]),
+            lambda: qml.Hamiltonian([pnp.array(0.5), pnp.array(0.3)], [qml.Z(0), qml.Identity(1)]),
+            lambda: qml.s_prod(pnp.array(2.0), qml.Hamiltonian(pnp.array([0.25, 0.15]), [qml.Z(0), qml.Identity(1)])),
+        ],
+    )
+    def test_pennylane_numpy_coefficients_are_rebuilt_as_plain_numpy_ones(
+        self, make_observable: Callable[[], qml.operation.Operator]
+    ) -> None:
+        rebuilt = live_observable(make_observable())
+        assert type(rebuilt.coeffs) is np.ndarray
+        assert rebuilt.coeffs.dtype == np.float64
+        np.testing.assert_allclose(rebuilt.coeffs, [0.5, 0.3], atol=ATOL_SCALAR_COMPARISON, rtol=RTOL_SCALAR_COMPARISON)
+        assert [operator.name for operator in rebuilt.ops] == ["PauliZ", "Identity"]
+
+    def test_coefficients_of_shapes_one_and_scalar_are_stacked_into_one_differentiable_tensor(self) -> None:
+        weights = torch.tensor([0.4, 0.3], dtype=torch.float64, requires_grad=True)
+        observable = qml.Hamiltonian([weights[0].reshape(1), weights[1], 0.5], [*WORDS, qml.Z(2)])
+        rebuilt = live_observable(observable)
+        assert isinstance(rebuilt.coeffs, torch.Tensor)
+        assert rebuilt.coeffs.shape == (3,)
+        (gradient,) = torch.autograd.grad(rebuilt.coeffs.sum(), [weights])
+        np.testing.assert_allclose(
+            gradient.numpy(), [1.0, 1.0], atol=ATOL_SCALAR_COMPARISON, rtol=RTOL_SCALAR_COMPARISON
+        )
+        assert rebuilt.ops == observable.ops
+
+    @pytest.mark.parametrize("coefficients", [pnp.array([0.5, 0.3]), [pnp.array(0.5), pnp.array(0.3)]])
+    def test_a_grouped_hamiltonian_with_an_identity_term_gets_plain_numpy_coefficients(self, coefficients) -> None:
+        observable = qml.Hamiltonian(coefficients, [qml.Z(0), qml.Identity(1)], grouping_type="qwc")
+        rebuilt = live_observable(observable)
+        assert not any(isinstance(value, pnp.tensor) for value in [rebuilt.coeffs, *rebuilt.coeffs])
+        assert rebuilt.grouping_indices == observable.grouping_indices
+        np.testing.assert_allclose(rebuilt.coeffs, [0.5, 0.3], atol=ATOL_SCALAR_COMPARISON, rtol=RTOL_SCALAR_COMPARISON)
+
+    def test_copied_one_element_coefficients_of_a_list_are_scalars_sharing_nothing_with_the_original(self) -> None:
+        weight = torch.tensor([0.4], dtype=torch.float64, requires_grad=True)
+        values = _copied_coefficients([weight, 0.5])
+        assert values[0].shape == () and values[0] is not weight
+        assert values[1] == 0.5

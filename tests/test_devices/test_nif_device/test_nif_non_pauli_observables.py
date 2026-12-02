@@ -142,3 +142,45 @@ class TestNifNonPauliObservables:
         observable = qml.Hamiltonian([0.3], [qml.Hadamard(1) @ qml.Hadamard(1)])
         value = float(self.expectation(NIFDevice(wires=N_QUBITS), observable))
         np.testing.assert_allclose(value, 0.3, atol=DOUBLE_PRECISION_ATOL, rtol=0)
+
+    @pytest.mark.parametrize(
+        "make_observable",
+        [
+            lambda: qml.Z(0) + qml.Projector([0], wires=[1]),
+            lambda: 0.7 * qml.Z(0) + 0.5 * qml.Projector([0], wires=[1]) + 0.2 * qml.Identity(2),
+            lambda: qml.Z(0) @ qml.Projector([0], wires=[1]),
+            lambda: 0.5 * qml.Projector([0, 1], wires=[1, 2]),
+            lambda: qml.Hamiltonian([0.5, 0.2], [qml.Projector([0], wires=[1]), qml.Hadamard(0)]),
+            lambda: qml.Hamiltonian([0.5, 1.0], [qml.Z(0) + 0.5 * qml.Projector([0], wires=[1]), qml.Z(3)]),
+        ],
+    )
+    def test_a_direct_evaluation_of_an_observable_with_a_non_pauli_part_matches_default_qubit(
+        self, make_observable: Callable[[], qml.operation.Operator]
+    ) -> None:
+        device = NIFDevice(wires=N_QUBITS)
+        device.apply(
+            [
+                qml.BasisState(np.array([0, 1, 0, 1]), wires=range(N_QUBITS)),
+                qml.IsingXX(0.4, wires=[0, 1]),
+                qml.IsingYY(0.3, wires=[1, 2]),
+                CompRzRz(np.array([0.6, 0.2]), wires=[1, 2]),
+                qml.IsingXY(0.5, wires=[1, 2]),
+            ]
+        )
+        expected = self.expectation(qml.device("default.qubit", wires=N_QUBITS), make_observable())
+        np.testing.assert_allclose(
+            qml.math.to_numpy(device.exact_expval(make_observable())),
+            qml.math.to_numpy(expected),
+            atol=ATOL_SCALAR_COMPARISON,
+            rtol=RTOL_SCALAR_COMPARISON,
+        )
+
+    def test_a_direct_evaluation_differentiates_the_weights_of_an_observable_with_a_non_pauli_part(self) -> None:
+        weights = torch.tensor([0.7, 0.5], dtype=torch.float64, requires_grad=True)
+        device = NIFDevice(wires=N_QUBITS)
+        device.apply([qml.BasisState(np.array([0, 1, 0, 1]), wires=range(N_QUBITS)), qml.IsingXX(0.4, wires=[0, 1])])
+        value = device.exact_expval(weights[0] * qml.Z(0) + weights[1] * qml.Projector([0], wires=[1]))
+        (gradient,) = torch.autograd.grad(value, [weights])
+        expected = [float(device.exact_expval(qml.Z(0))), float(device.exact_expval(qml.Projector([0], wires=[1])))]
+        np.testing.assert_allclose(gradient.numpy(), expected, atol=ATOL_SCALAR_COMPARISON, rtol=RTOL_SCALAR_COMPARISON)
+        assert min(abs(term) for term in expected) > ATOL_SCALAR_COMPARISON

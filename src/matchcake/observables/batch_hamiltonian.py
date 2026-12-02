@@ -17,6 +17,19 @@ class BatchHamiltonian(qml.Hamiltonian):
     def name(self):
         return self.__class__.__name__
 
+    def map_wires(self, wire_map: dict) -> "BatchHamiltonian":
+        """Return this batch Hamiltonian on other wires, keeping its class.
+
+        The rule of PennyLane for a linear combination returns a plain one, whose expectation value
+        is one number and not one per term.
+
+        :param wire_map: The new wire of each wire to replace.
+        :type wire_map: dict
+        :return: The batch Hamiltonian with its terms on the new wires.
+        :rtype: BatchHamiltonian
+        """
+        return type(self)(self.coeffs, [operator.map_wires(wire_map) for operator in self.ops])
+
     def eigvals(self):
         return qml.math.stack([op.eigvals() for op in self.ops])
 
