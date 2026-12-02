@@ -37,3 +37,11 @@ class TestBatchHamiltonian:
         np.testing.assert_array_equal(bound.ops[1].data[0], new_matrix)
         assert bound.ops[0] is hamiltonian.ops[0]
         np.testing.assert_array_equal(hamiltonian.coeffs, [0.5, 0.25])
+
+    def test_map_wires_keeps_the_class_and_one_group_of_wires_per_term(self):
+        hamiltonian = BatchHamiltonian([0.3, 0.7], [qml.Z("a"), qml.Z("b") @ qml.Z("c")])
+        mapped = hamiltonian.map_wires({"a": 0, "b": 1, "c": 2})
+        assert isinstance(mapped, BatchHamiltonian)
+        assert [operator.wires.tolist() for operator in mapped.ops] == [[0], [1, 2]]
+        assert list(mapped.coeffs) == [0.3, 0.7]
+        assert [operator.wires.tolist() for operator in hamiltonian.ops] == [["a"], ["b", "c"]]

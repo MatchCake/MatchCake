@@ -24,7 +24,7 @@ from pennylane.measurements import (
     VnEntropyMP,
 )
 from pennylane.operation import Operation, StatePrepBase
-from pennylane.ops.op_math import Adjoint, Pow
+from pennylane.ops.op_math import Adjoint, Pow, Prod, SProd, Sum
 from pennylane.ops.qubit.observables import BasisStateProjector
 from pennylane.tape import QuantumScript
 from pennylane.transforms.core import CompilePipeline
@@ -70,7 +70,7 @@ from .expval_strategies.m_pfaffian._extended_covariance import (
     sptm_lift as _sptm_lift,
 )
 from .expval_strategies.terms_splitter import TermsSplitter
-from .nif_preprocessing import nif_split_non_commuting
+from .nif_preprocessing import live_observable, nif_map_wire_labels, nif_split_non_commuting
 from .probability_strategies import (
     CliffordSumStrategy,
     ExplicitSumStrategy,
@@ -333,12 +333,28 @@ class NonInteractingFermionicDevice(qml.devices.Device):
         show_progress: Optional[bool] = None,
         **kwargs,
     ):
+        wire_map: Optional[Dict[Any, int]] = None
         if wires is not None:
             if isinstance(wires, int):
                 assert wires > 1, "At least two wires are required for this device."
             else:
-                assert len(list(wires)) > 1, "At least two wires are required for this device."
+                labels = Wires(wires)
+                assert len(labels) > 1, "At least two wires are required for this device."
+                if any(not isinstance(label, (int, np.integer)) for label in labels):
+                    wire_map = {label: position for position, label in enumerate(labels)}
+                    misplaced = [
+                        label
+                        for label, position in wire_map.items()
+                        if isinstance(label, (int, np.integer)) and label != position
+                    ]
+                    if misplaced:
+                        raise ValueError(
+                            f"The integer wire labels {misplaced} are not at their own position in {labels.tolist()}. "
+                            "Among other labels, an integer label must be its position in the wire order."
+                        )
+                    wires = range(len(labels))
         super().__init__(wires=wires)
+        self._wire_map = wire_map
         self._shots = Shots(shots)
         self._debugger = kwargs.get("debugger", None)
         self._init_kwargs = kwargs
@@ -419,6 +435,7 @@ class NonInteractingFermionicDevice(qml.devices.Device):
             self._records.add_blocks(layer)
         self.__dict__.setdefault("_continuous_wires_cache", None)
         self.__dict__.setdefault("_batch_size", None)
+        self.__dict__.setdefault("_wire_map", None)
 
     def __copy__(self) -> "NonInteractingFermionicDevice":
         """Return a shallow copy whose gates do not write into the matrix of this device.
@@ -887,6 +904,10 @@ class NonInteractingFermionicDevice(qml.devices.Device):
             return self.get_states_probability(observable.get_states(), observable.get_batch_wires())
         if isinstance(observable, qml.Hermitian):
             return self._hermitian_exact_expval(observable)
+        if isinstance(observable, (Sum, SProd, Prod)) and observable.pauli_rep is None:
+            rebuilt = live_observable(observable, self.R_DTYPE)
+            if isinstance(rebuilt, qml.ops.LinearCombination) and all(term is not observable for term in rebuilt.ops):
+                return self._weighted_exact_expval(rebuilt.coeffs, rebuilt.ops)
         if self.m_pfaffian_expval_strategy.can_execute(self.state_prep_op, observable):
             return self.m_pfaffian_expval_strategy(
                 self.state_prep_op,
@@ -1308,6 +1329,8 @@ class NonInteractingFermionicDevice(qml.devices.Device):
 
         The pipeline decomposes unsupported operations, splits circuits with non-commuting
         observables (preserving BatchHamiltonian measurements), and expands broadcast dimensions.
+        On a device built with wire labels that are not all integers, the labels of a circuit are
+        first mapped to their positions in the device wire order, which are the wires of the device.
 
         :param execution_config: Execution configuration options.
         :type execution_config: Optional[ExecutionConfig]
@@ -1315,6 +1338,8 @@ class NonInteractingFermionicDevice(qml.devices.Device):
         :rtype: CompilePipeline
         """
         program = CompilePipeline()
+        if self._wire_map is not None:
+            program.add_transform(nif_map_wire_labels, wire_map=self._wire_map)
         program.add_transform(
             decompose,
             stopping_condition=self._stopping_condition,
@@ -1813,6 +1838,27 @@ class NonInteractingFermionicDevice(qml.devices.Device):
             word_expval = qml.math.real(self.exact_expval(pauli_word))  # (...)
             weighted_terms.append(utils.math.convert_and_cast_like(coeff, word_expval) * word_expval)
         # The sum broadcasts the unbatched identity term over the batch dimensions.
+        return sum(weighted_terms[1:], weighted_terms[0])
+
+    def _weighted_exact_expval(self, coefficients: Sequence[Any], operators: Sequence[qml.operation.Operator]) -> Any:
+        """Compute the exact expectation value of a weighted sum of terms, each evaluated on its own.
+
+        This is how an observable with a part that has no Pauli representation, such as
+        ``Z(0) + Projector``, is evaluated: no expval strategy takes it as one observable.
+
+        :param coefficients: The coefficient of each term.
+        :type coefficients: Sequence[Any]
+        :param operators: The terms, each one an observable :meth:`exact_expval` evaluates.
+        :type operators: Sequence[qml.operation.Operator]
+        :return: The expectation value of the sum, shape (...) for batched circuits.
+        :rtype: TensorLike
+        """
+        weighted_terms = []
+        for coefficient, operator in zip(coefficients, operators):
+            value = qml.math.real(self.exact_expval(operator))  # (...)
+            if isinstance(value, torch.Tensor) and not isinstance(coefficient, torch.Tensor):
+                coefficient = torch.as_tensor(np.asarray(coefficient), device=value.device)
+            weighted_terms.append(coefficient * value)
         return sum(weighted_terms[1:], weighted_terms[0])
 
     def _check_observable_against_barriers(self, observable: qml.operation.Operator) -> None:

@@ -2,6 +2,7 @@ from typing import Any, Dict, List, Optional, Set, Tuple
 
 import numpy as np
 import pennylane as qml
+import pennylane.numpy as pnp
 import torch
 from pennylane.measurements import ExpectationMP
 from pennylane.operation import Operator
@@ -10,6 +11,7 @@ from pennylane.ops.qubit import Projector
 from pennylane.ops.qubit.observables import BasisStateProjector
 from pennylane.tape import QuantumScript
 from pennylane.typing import PostprocessingFn, ResultBatch
+from pennylane.wires import WireError, Wires
 
 from .. import utils
 from ..observables.batch_hamiltonian import BatchHamiltonian
@@ -87,26 +89,56 @@ def live_observable(observable: Operator, r_dtype: Optional[torch.dtype] = None)
 
 
 def _with_array_coefficients(observable: Operator, r_dtype: Optional[torch.dtype] = None) -> Operator:
-    """Rebuild an observable read live whose coefficients are all python numbers, with a numpy array of them.
+    """Rebuild an observable read live whose coefficients PennyLane cannot combine with a torch result.
 
-    PennyLane multiplies each coefficient into the torch value measured for its term, and torch
-    reads a python float in its default precision, single unless changed: ``Hamiltonian([0.1], ...)``
-    and ``0.1 * Z(0)`` would be off by a relative ``1e-8`` on a double-precision device. A numpy
-    array keeps its precision. The terms are kept as written.
+    PennyLane multiplies each coefficient into the torch value measured for its term, and adds the
+    coefficient of an identity term to the result:
+
+    - torch reads a python float in its default precision, single unless changed:
+      ``Hamiltonian([0.1], ...)`` and ``0.1 * Z(0)`` would be off by a relative ``1e-8`` on a
+      double-precision device. A numpy array keeps its precision.
+    - a pennylane.numpy coefficient converts the torch result it is added to into a numpy array,
+      which raises when that result requires a gradient. It is replaced by a plain numpy one.
+    - a list mixing one-element tensors of shapes ``()`` and ``(1,)`` gives per-term results that
+      cannot be stacked. Its coefficients are stacked into one tensor.
+
+    The terms are kept as written.
 
     :param observable: A plain Pauli word, a Hamiltonian, or a scalar multiple of either.
     :param r_dtype: The real dtype of the device, double precision when not given.
     :return: The Hamiltonian to measure instead, or the observable itself when it carries no
-        coefficient, a coefficient that is not a python number, or only identity terms, or is a
+        coefficient, coefficients PennyLane combines as they are, or only identity terms, or is a
         ``BatchHamiltonian``, which the device evaluates as one observable.
     :rtype: Operator
     """
     if not isinstance(observable, (qml.ops.LinearCombination, SProd)) or isinstance(observable, BatchHamiltonian):
         return observable
     coefficients, operators = observable.terms()
-    if not operators or _is_identity_only(operators) or not _are_python_numbers(coefficients):
+    if not operators or _is_identity_only(operators):
         return observable
-    return qml.Hamiltonian(_in_working_precision(np.array(coefficients), observable, r_dtype), operators)
+    if _are_python_numbers(coefficients) or isinstance(coefficients, pnp.tensor):
+        coefficients = np.array(coefficients)
+    elif _needs_stacking(coefficients):
+        coefficients = utils.stacked_coefficients(list(coefficients))
+    else:
+        return observable
+    return qml.Hamiltonian(_in_working_precision(coefficients, observable, r_dtype), operators)
+
+
+def _needs_stacking(coefficients: TensorLike) -> bool:
+    """Whether a list of coefficients holds one that PennyLane cannot combine with a torch result.
+
+    :param coefficients: The coefficients of an observable.
+    :return: ``True`` for a list or tuple holding a pennylane.numpy value, or a one-element torch
+        tensor that is not 0-d.
+    :rtype: bool
+    """
+    if not isinstance(coefficients, (list, tuple)):
+        return False
+    return any(
+        isinstance(value, pnp.tensor) or (isinstance(value, torch.Tensor) and value.numel() == 1 and value.ndim > 0)
+        for value in coefficients
+    )
 
 
 def _are_python_numbers(coefficients: TensorLike) -> bool:
@@ -138,6 +170,9 @@ def _live_grouped_hamiltonian(observable: Operator, r_dtype: Optional[torch.dtyp
     operators = list(observable.ops)
     if not any(_holds_trainable_scalar(operator) for operator in operators):
         coefficients = _copied_coefficients(observable.coeffs)
+        if any(isinstance(operator, qml.Identity) for operator in operators):
+            # PennyLane adds the coefficient of an identity term to the torch result
+            coefficients = _without_autograd_wrapper(coefficients)
         if _are_python_numbers(coefficients):
             coefficients = _in_working_precision(np.array(coefficients), observable, r_dtype)
     else:
@@ -398,7 +433,9 @@ def _copied_coefficients(coefficients: TensorLike) -> TensorLike:
     """A copy of a Hamiltonian's coefficients, of the same type and precision, sharing no array with them.
 
     :param coefficients: A torch tensor, a numpy or pennylane.numpy array, or a list of scalars.
-    :return: The copy. A python scalar, and an array that cannot change in place, are kept as they are.
+    :return: The copy, a one-element torch tensor of a list as a 0-d one, see
+        :func:`_with_array_coefficients`. A python scalar, and an array that cannot change in place,
+        are kept as they are.
     :rtype: TensorLike
     """
     if isinstance(coefficients, torch.Tensor):
@@ -406,7 +443,25 @@ def _copied_coefficients(coefficients: TensorLike) -> TensorLike:
     if isinstance(coefficients, np.ndarray):
         return coefficients.copy()
     if isinstance(coefficients, (list, tuple)):
-        return [_copied_coefficients(value) for value in coefficients]
+        values = [_copied_coefficients(value) for value in coefficients]
+        return [
+            value.reshape(()) if isinstance(value, torch.Tensor) and value.numel() == 1 else value for value in values
+        ]
+    return coefficients
+
+
+def _without_autograd_wrapper(coefficients: TensorLike) -> TensorLike:
+    """Coefficients held as pennylane.numpy values, as plain numpy ones.
+
+    :param coefficients: The coefficients of a Hamiltonian.
+    :return: A plain numpy array for a pennylane.numpy one, a list with plain numpy values for a
+        list holding pennylane.numpy ones, and anything else as it is.
+    :rtype: TensorLike
+    """
+    if isinstance(coefficients, pnp.tensor):
+        return np.array(coefficients)
+    if isinstance(coefficients, (list, tuple)):
+        return [np.array(value) if isinstance(value, pnp.tensor) else value for value in coefficients]
     return coefficients
 
 
@@ -622,3 +677,35 @@ def nif_split_non_commuting(
         return outputs[0] if n_measurements == 1 else tuple(outputs)
 
     return tapes, differentiable_postprocessing
+
+
+@qml.transform
+def nif_map_wire_labels(tape: QuantumScript, wire_map: Dict[Any, int]) -> Tuple[List[QuantumScript], PostprocessingFn]:
+    """Replace the wire labels of a circuit by their positions in the wire order of the device.
+
+    A circuit already on positions, such as one this transform has mapped before, is returned as it
+    is. A circuit mixing labels with other wires is refused: a wire that is not a label would
+    otherwise be read as the position of another one.
+
+    :param tape: The circuit.
+    :param wire_map: The position of each wire label of the device.
+    :return: The circuit on positions, and a function returning its result.
+    :rtype: Tuple[List[QuantumScript], PostprocessingFn]
+    :raises WireError: If the circuit has a wire that is not a label of the device, unless all of
+        its wires are positions.
+    """
+    positions = set(wire_map.values())
+    wires: Dict[Any, None] = {}
+    for operator in tape:
+        for wire in operator.wires:
+            # the wires of a BatchHamiltonian or a BatchProjector are those of its terms, one group each
+            wires.update(dict.fromkeys(wire if isinstance(wire, Wires) else [wire]))
+    unknown = [wire for wire in wires if wire not in wire_map]
+    if unknown and any(isinstance(wire, str) or wire not in positions for wire in wires):
+        raise WireError(f"Cannot run a circuit with wires {unknown} on a device with wires {list(wire_map)}.")
+    if not unknown:
+        tape = tape.copy(
+            operations=[operation.map_wires(wire_map) for operation in tape.operations],
+            measurements=[measurement.map_wires(wire_map) for measurement in tape.measurements],
+        )
+    return [tape], lambda results: results[0]

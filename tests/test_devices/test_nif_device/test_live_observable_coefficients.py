@@ -993,7 +993,7 @@ class TestLiveObservableCoefficients:
         weight = torch.tensor(0.0, dtype=torch.float64, requires_grad=requires_grad)
         observable = qml.Projector([1], wires=[0]) @ qml.s_prod(weight, qml.X(1) @ qml.X(2))
         np.testing.assert_allclose(
-            float(self.expectation(NIFDevice(wires=N_QUBITS), observable)),
+            float(self.expectation(NIFDevice(wires=N_QUBITS), observable).detach()),
             0.0,
             atol=ATOL_SCALAR_COMPARISON,
             rtol=RTOL_SCALAR_COMPARISON,
@@ -1188,5 +1188,57 @@ class TestLiveObservableCoefficients:
         weight = torch.tensor(0.7, dtype=torch.float64, requires_grad=True)
         value = self.expectation(NIFDevice(wires=N_QUBITS), weight * (qml.Hadamard(1) @ qml.Hadamard(1)))
         (gradient,) = torch.autograd.grad(value, [weight])
-        np.testing.assert_allclose(float(value), 0.7, atol=ATOL_SCALAR_COMPARISON, rtol=RTOL_SCALAR_COMPARISON)
+        np.testing.assert_allclose(float(value.detach()), 0.7, atol=ATOL_SCALAR_COMPARISON, rtol=RTOL_SCALAR_COMPARISON)
         np.testing.assert_allclose(float(gradient), 1.0, atol=ATOL_SCALAR_COMPARISON, rtol=RTOL_SCALAR_COMPARISON)
+
+    @pytest.mark.parametrize("grouping_type", [None, "qwc"])
+    def test_hamiltonian_coefficients_of_shapes_one_and_scalar_are_evaluated_and_differentiated(
+        self, grouping_type
+    ) -> None:
+        weights = torch.tensor([0.4, 0.3], dtype=torch.float64, requires_grad=True)
+        operators = [qml.Z(0) @ qml.Z(2), qml.X(1) @ qml.X(2), qml.Z(0) @ qml.Z(1)]
+
+        def build() -> qml.operation.Operator:
+            coefficients = [weights[0].reshape(1), weights[1], 0.5]
+            return qml.Hamiltonian(coefficients, operators, grouping_type=grouping_type)
+
+        value = self.expectation(NIFDevice(wires=N_QUBITS), build())
+        (gradient,) = torch.autograd.grad(value, [weights])
+        expected = self.expectation(qml.device("default.qubit", wires=N_QUBITS), build())
+        (expected_gradient,) = torch.autograd.grad(expected, [weights])
+        assert value.shape == ()
+        np.testing.assert_allclose(
+            value.detach().numpy(), expected.detach().numpy(), atol=ATOL_SCALAR_COMPARISON, rtol=RTOL_SCALAR_COMPARISON
+        )
+        np.testing.assert_allclose(
+            gradient.numpy(), expected_gradient.numpy(), atol=ATOL_SCALAR_COMPARISON, rtol=RTOL_SCALAR_COMPARISON
+        )
+        assert np.max(np.abs(expected_gradient.numpy())) > ATOL_SCALAR_COMPARISON
+
+    @pytest.mark.parametrize(
+        "build",
+        [
+            lambda: qml.Hamiltonian(pnp.array([0.5, 0.3]), [qml.Z(0), qml.Identity(1)]),
+            lambda: qml.Hamiltonian([pnp.array(0.5), pnp.array(0.3)], [qml.Z(0), qml.Identity(1)]),
+            lambda: qml.Hamiltonian(pnp.array([0.5, 0.3]), [qml.Z(0), qml.Identity(1)], grouping_type="qwc"),
+            lambda: qml.s_prod(pnp.array(2.0), qml.Hamiltonian(pnp.array([0.5, 0.3]), [qml.Z(0), qml.Identity(1)])),
+        ],
+    )
+    def test_pennylane_numpy_coefficients_with_an_identity_term_follow_a_trainable_circuit(
+        self, build: Callable
+    ) -> None:
+        angle = torch.tensor(0.4, dtype=torch.float64, requires_grad=True)
+        with warnings.catch_warnings():
+            # PennyLane warns about mixing autograd and torch when it builds the circuit, on any device
+            warnings.filterwarnings("ignore", "Contains tensors of types", UserWarning)
+            value = self.expectation(NIFDevice(wires=N_QUBITS), build(), angle)
+            expected = self.expectation(qml.device("default.qubit", wires=N_QUBITS), build(), angle)
+        (gradient,) = torch.autograd.grad(value, [angle])
+        (expected_gradient,) = torch.autograd.grad(expected, [angle])
+        np.testing.assert_allclose(
+            value.detach().numpy(), expected.detach().numpy(), atol=ATOL_SCALAR_COMPARISON, rtol=RTOL_SCALAR_COMPARISON
+        )
+        np.testing.assert_allclose(
+            float(gradient), float(expected_gradient), atol=ATOL_SCALAR_COMPARISON, rtol=RTOL_SCALAR_COMPARISON
+        )
+        assert abs(float(expected_gradient)) > ATOL_SCALAR_COMPARISON
