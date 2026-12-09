@@ -12,6 +12,14 @@ matchcake.utils.block\_diagonalize\_covariance module
    :undoc-members:
    :show-inheritance:
 
+matchcake.utils.branch\_covariance\_toolbox module
+--------------------------------------------------
+
+.. automodule:: matchcake.utils.branch_covariance_toolbox
+   :members:
+   :undoc-members:
+   :show-inheritance:
+
 matchcake.utils.constants module
 --------------------------------
 

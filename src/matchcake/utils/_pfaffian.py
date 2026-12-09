@@ -7,8 +7,8 @@ import torch_pfaffian
 from pennylane.typing import TensorLike
 
 from . import torch_utils
-from .math import convert_and_cast_like
-from .torch_utils import infer_real_dtype
+from .math import complex_dtype_name_like, convert_and_cast_like, convert_like_and_cast_to
+from .torch_utils import infer_complex_dtype, infer_real_dtype
 
 
 def signed_pfaffian(matrix: TensorLike, dtype: Optional[torch.dtype] = None, **kwargs) -> TensorLike:
@@ -31,6 +31,43 @@ def signed_pfaffian(matrix: TensorLike, dtype: Optional[torch.dtype] = None, **k
     if dtype is None:
         dtype = infer_real_dtype(matrix)
     return pfaffian(matrix, sign=True, dtype=dtype, **kwargs)
+
+
+def signed_pfaffian_complex(matrix: TensorLike, dtype: Optional[torch.dtype] = None, **kwargs) -> TensorLike:
+    r"""
+    Compute the signed Pfaffian of a complex antisymmetric matrix (or batch).
+
+    The result keeps its sign and its imaginary part. :func:`signed_pfaffian` infers a real working
+    precision and :func:`pfaffian` returns a magnitude by default, so neither of them fits a matrix
+    whose Pfaffian is complex.
+
+    :param matrix: Complex antisymmetric matrix of even size ``(..., 2k, 2k)``.
+    :type matrix: TensorLike
+    :param dtype: Complex working precision for the internal computation. Defaults to ``None``, in
+        which case the precision is inferred from ``matrix`` (e.g. a ``complex64`` input keeps
+        ``complex64`` internals).
+    :type dtype: Optional[torch.dtype]
+    :param kwargs: Keyword arguments forwarded to :func:`pfaffian`, such as ``chunk_size``.
+    :return: Signed Pfaffian of shape ``(...,)``, in the backend of ``matrix`` and in the complex dtype
+        of the working precision.
+    :rtype: TensorLike
+    :raises TypeError: If ``dtype`` is given and is not a ``torch.dtype``.
+    :raises ValueError: If ``dtype`` is given and is not a complex dtype.
+    """
+    if dtype is None:
+        dtype = infer_complex_dtype(matrix)
+    elif not isinstance(dtype, torch.dtype):
+        raise TypeError(f"signed_pfaffian_complex expects a torch.dtype, got {dtype!r} of type {type(dtype).__name__}.")
+    elif not dtype.is_complex:
+        raise ValueError(
+            f"signed_pfaffian_complex requires a complex working dtype, got {dtype}. A real dtype "
+            f"truncates the matrix before the reduction, so the result would be Pf(Re M), which is "
+            f"not Re(Pf M). Use signed_pfaffian for the real signed Pfaffian."
+        )
+    matrix_t = torch_utils.to_tensor(matrix, dtype=dtype)
+    result = pfaffian(matrix_t, sign=True, dtype=dtype, **kwargs)
+    # A cast to the dtype of a real ``matrix`` would drop the imaginary part.
+    return convert_like_and_cast_to(result, matrix, dtype=complex_dtype_name_like(matrix_t))
 
 
 def sector_pfaffian_features(
@@ -120,6 +157,8 @@ def pfaffian(
     Both paths accept real and complex matrices. With a complex ``matrix`` the signed path
     (``sign=True``) returns the complex Pfaffian, and both paths backpropagate with PyTorch's
     Wirtinger convention.
+    Use :func:`signed_pfaffian_complex` for a complex input rather than passing an explicit real
+    ``dtype``, so that the complex working precision is inferred rather than truncated.
 
     :param matrix: Matrix to compute the Pfaffian of, of shape ``(..., 2n, 2n)``.
     :param sign: When ``True`` return the signed Pfaffian, otherwise its magnitude. Defaults

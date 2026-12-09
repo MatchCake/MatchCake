@@ -1,5 +1,5 @@
 import itertools
-from typing import Optional, Sequence, Tuple, Union
+from typing import Optional, Sequence, Tuple, Union, cast
 
 import numpy as np
 import torch
@@ -393,6 +393,52 @@ class CovarianceMatrixToolbox:
             CovarianceMatrixToolbox._convert_real_like(sptm, covariance_matrix, covariance_t),
             CovarianceMatrixToolbox._convert_real_like(polarizations, covariance_matrix, covariance_t),
         )
+
+    @staticmethod
+    def basis_state_covariance_block(
+        bits: TensorLike, dim: Optional[int] = None, dtype: Optional[torch.dtype] = None
+    ) -> TensorLike:
+        r"""
+        Build the covariance matrix of a computational-basis state, padded with zeros to a given size.
+
+        For the bits :math:`y` of :math:`n` qubits, the matrix is
+
+        .. math::
+            (\Lambda_y)_{2k, 2k+1} = -(\Lambda_y)_{2k+1, 2k} = 2 y_k - 1 = -(-1)^{y_k},
+
+        which is :meth:`from_polarizations` at :math:`\lambda_k = (-1)^{y_k}`. The rows and columns
+        from :math:`2n` on are zero, so that the block of an outcome on the physical modes can be added
+        to a covariance matrix that has more modes.
+
+        :param bits: Bits of shape ``(..., n)``, each equal to 0 or 1.
+        :type bits: TensorLike
+        :param dim: Size of the matrix, at least ``2n``. Defaults to ``None``, for ``2n``.
+        :type dim: Optional[int]
+        :param dtype: Dtype of the matrix. Defaults to ``None``, for ``float64``.
+        :type dtype: Optional[torch.dtype]
+        :return: Antisymmetric matrix of shape ``(..., dim, dim)``, in the backend of ``bits`` and on
+            its device.
+        :rtype: TensorLike
+        :raises ValueError: If a bit is not 0 or 1, or if ``dim`` is smaller than ``2n``.
+        """
+        if dtype is None:
+            dtype = torch.float64
+        bits_t = bits if isinstance(bits, torch.Tensor) else torch.as_tensor(np.asarray(bits))
+        if bits_t.ndim == 0:
+            raise ValueError("expected bits of shape (..., n), got a scalar.")
+        bits_t = bits_t.to(infer_real_dtype(torch.empty(0, dtype=dtype)))
+        if not bool(torch.all((bits_t == 0) | (bits_t == 1))):
+            raise ValueError("every bit must be equal to 0 or 1.")
+        n_modes = bits_t.shape[-1]
+        if dim is None:
+            dim = 2 * n_modes
+        if dim < 2 * n_modes:
+            raise ValueError(f"dim = {dim} is too small for {n_modes} bits, which need at least {2 * n_modes}.")
+        polarizations = 1 - 2 * bits_t
+        covariance = cast(torch.Tensor, CovarianceMatrixToolbox.from_polarizations(polarizations))
+        padding = dim - 2 * n_modes
+        covariance = torch.nn.functional.pad(covariance, (0, padding, 0, padding))
+        return convert_like_and_cast_to(covariance, bits, dtype=torch_dtype_name(dtype))
 
     @staticmethod
     def _as_real_torch(tensor: TensorLike) -> torch.Tensor:
