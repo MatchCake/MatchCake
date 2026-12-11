@@ -212,6 +212,8 @@ linkcheck_timeout = 30
 linkcheck_ignore = [
     # GitHub answers 404 to unauthenticated clients on this path.
     r"https://github\.com/MatchCake/MatchCake/stargazers",
+    # IOPscience answers 403 to the runners of GitHub Actions; the article is reachable in a browser.
+    r"https://iopscience\.iop\.org/",
     # Links into this repository's own tree cannot be resolved over HTTP from a pull request that
     # adds or moves the file they point to, because the branch only gains it once the pull request
     # is merged. The .github/scripts/resolve_repository_links.py script, run by the Link-Check job

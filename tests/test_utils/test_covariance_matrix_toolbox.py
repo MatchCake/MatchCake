@@ -7,6 +7,7 @@ from matchcake.operations.single_particle_transition_matrices import (
     SingleParticleTransitionMatrixOperation,
 )
 from matchcake.operations.state_preparation import ProductState
+from matchcake.utils import signed_pfaffian_complex
 from matchcake.utils.covariance_matrix_toolbox import CovarianceMatrixToolbox
 from matchcake.utils.majorana import get_majorana
 
@@ -524,4 +525,110 @@ class TestCovarianceMatrixToolbox:
             reduced_density,
             atol=ATOL_MATRIX_COMPARISON,
             rtol=RTOL_MATRIX_COMPARISON,
+        )
+
+    @pytest.mark.parametrize("bits", [[0], [1], [0, 1], [1, 1, 0]])
+    def test_the_basis_state_block_encodes_the_outcome_bits(self, bits):
+        block = CovarianceMatrixToolbox.basis_state_covariance_block(np.asarray(bits), dtype=torch.complex128)
+        expected = np.zeros((2 * len(bits), 2 * len(bits)), dtype=complex)
+        for qubit, bit in enumerate(bits):
+            expected[2 * qubit, 2 * qubit + 1] = 2 * bit - 1
+            expected[2 * qubit + 1, 2 * qubit] = -(2 * bit - 1)
+        np.testing.assert_allclose(block, expected, atol=ATOL_MATRIX_COMPARISON, rtol=0)
+
+    @pytest.mark.parametrize("bits", [[0, 1], [1, 1, 0]])
+    def test_the_basis_state_block_matches_from_polarizations(self, bits):
+        polarizations = (-1.0) ** np.asarray(bits)
+        np.testing.assert_allclose(
+            CovarianceMatrixToolbox.basis_state_covariance_block(np.asarray(bits)),
+            CovarianceMatrixToolbox.from_polarizations(polarizations),
+            atol=ATOL_MATRIX_COMPARISON,
+            rtol=0,
+        )
+
+    @pytest.mark.parametrize("bits", [[0, 1], [1, 1, 0]])
+    def test_a_larger_dim_leaves_the_trailing_block_zero(self, bits):
+        physical = 2 * len(bits)
+        block = CovarianceMatrixToolbox.basis_state_covariance_block(np.asarray(bits), physical + 2)
+        assert tuple(block.shape) == (physical + 2, physical + 2)
+        np.testing.assert_allclose(
+            block[:physical, :physical],
+            CovarianceMatrixToolbox.basis_state_covariance_block(np.asarray(bits)),
+            atol=ATOL_MATRIX_COMPARISON,
+            rtol=0,
+        )
+        np.testing.assert_allclose(block[physical:, :], 0.0, atol=ATOL_MATRIX_COMPARISON, rtol=0)
+        np.testing.assert_allclose(block[:, physical:], 0.0, atol=ATOL_MATRIX_COMPARISON, rtol=0)
+
+    @pytest.mark.parametrize("bits", [[0], [0, 1], [1, 1, 0], [0, 1, 1, 0]])
+    def test_the_pfaffian_of_the_basis_state_block_is_the_product_of_the_signs(self, bits):
+        block = CovarianceMatrixToolbox.basis_state_covariance_block(torch.tensor(bits), dtype=torch.complex128)
+        expected = float(np.prod([2 * bit - 1 for bit in bits]))
+        np.testing.assert_allclose(
+            complex(signed_pfaffian_complex(block)), expected + 0.0j, atol=ATOL_SCALAR_COMPARISON
+        )
+
+    @pytest.mark.parametrize("batch_shape", [(3,), (2, 2)])
+    def test_the_basis_state_block_supports_leading_batch_dimensions(self, batch_shape):
+        bits = np.random.default_rng(TEST_SEED).integers(0, 2, size=batch_shape + (3,))
+        blocks = CovarianceMatrixToolbox.basis_state_covariance_block(bits, 8)
+        assert blocks.shape == batch_shape + (8, 8)
+        for index in np.ndindex(*batch_shape):
+            np.testing.assert_allclose(
+                blocks[index],
+                CovarianceMatrixToolbox.basis_state_covariance_block(bits[index], 8),
+                atol=ATOL_MATRIX_COMPARISON,
+                rtol=0,
+            )
+
+    @pytest.mark.parametrize("dtype", [torch.float32, torch.float64, torch.complex64, torch.complex128])
+    def test_the_basis_state_block_honours_the_requested_dtype(self, dtype):
+        assert CovarianceMatrixToolbox.basis_state_covariance_block(torch.tensor([0, 1]), 4, dtype).dtype == dtype
+        from_numpy = CovarianceMatrixToolbox.basis_state_covariance_block(np.array([0, 1]), 4, dtype)
+        assert from_numpy.dtype == np.dtype(str(dtype).rsplit(".", 1)[-1])
+
+    def test_the_basis_state_block_defaults_to_float64(self):
+        assert CovarianceMatrixToolbox.basis_state_covariance_block(torch.tensor([0, 1])).dtype == torch.float64
+        assert CovarianceMatrixToolbox.basis_state_covariance_block(np.array([0, 1])).dtype == np.float64
+
+    def test_the_basis_state_block_returns_the_backend_of_the_bits(self):
+        from_numpy = CovarianceMatrixToolbox.basis_state_covariance_block(np.array([1, 0, 1]), 6)
+        from_torch = CovarianceMatrixToolbox.basis_state_covariance_block(torch.tensor([1, 0, 1]), 6)
+        assert isinstance(from_numpy, np.ndarray)
+        assert isinstance(from_torch, torch.Tensor)
+        np.testing.assert_allclose(from_torch.numpy(), from_numpy, atol=ATOL_MATRIX_COMPARISON, rtol=0)
+
+    def test_the_basis_state_block_accepts_boolean_bits(self):
+        np.testing.assert_allclose(
+            CovarianceMatrixToolbox.basis_state_covariance_block(np.array([True, False])),
+            CovarianceMatrixToolbox.basis_state_covariance_block(np.array([1, 0])),
+            atol=ATOL_MATRIX_COMPARISON,
+            rtol=0,
+        )
+
+    @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA is not available.")
+    def test_the_basis_state_block_stays_on_the_device_of_the_bits(self):
+        block = CovarianceMatrixToolbox.basis_state_covariance_block(torch.tensor([1, 0], device="cuda"), 6)
+        assert block.device.type == "cuda"
+
+    @pytest.mark.parametrize("bits", [[0, 2], [-1, 1], [0.5, 1.0]])
+    def test_the_basis_state_block_rejects_values_that_are_not_bits(self, bits):
+        with pytest.raises(ValueError, match="0 or 1"):
+            CovarianceMatrixToolbox.basis_state_covariance_block(np.asarray(bits))
+
+    def test_the_basis_state_block_rejects_a_dim_that_is_too_small(self):
+        with pytest.raises(ValueError, match="too small"):
+            CovarianceMatrixToolbox.basis_state_covariance_block(np.array([0, 1, 1]), 4)
+
+    def test_the_basis_state_block_rejects_a_scalar(self):
+        with pytest.raises(ValueError, match="got a scalar"):
+            CovarianceMatrixToolbox.basis_state_covariance_block(np.array(1))
+
+    @pytest.mark.parametrize("dtype", [np.uint8, np.uint16, np.int8, bool])
+    def test_the_basis_state_block_accepts_every_integer_dtype(self, dtype):
+        np.testing.assert_allclose(
+            CovarianceMatrixToolbox.basis_state_covariance_block(np.array([0, 1, 1], dtype=dtype)),
+            CovarianceMatrixToolbox.basis_state_covariance_block(np.array([0, 1, 1])),
+            atol=ATOL_MATRIX_COMPARISON,
+            rtol=0,
         )
