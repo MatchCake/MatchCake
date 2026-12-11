@@ -188,6 +188,15 @@ class NonInteractingFermionicDevice(qml.devices.Device):
     _wires: Optional[Wires]
 
     R_DTYPE = torch.float64
+    # what a device built without wires replaces when it adds wires
+    _WIRE_DEPENDENT_ATTRIBUTES = (
+        "_wires",
+        "majorana_getter",
+        "_state_prep_op",
+        "_global_sptm",
+        "_batch_size",
+        "_batched",
+    )
     C_DTYPE = torch.complex128
 
     _supported_ops = {
@@ -354,6 +363,8 @@ class NonInteractingFermionicDevice(qml.devices.Device):
                         )
                     wires = range(len(labels))
         super().__init__(wires=wires)
+        # A device built without wires takes them from the operations it is given, and keeps doing so.
+        self._has_inferred_wires = wires is None
         self._wire_map = wire_map
         self._shots = Shots(shots)
         self._debugger = kwargs.get("debugger", None)
@@ -436,6 +447,7 @@ class NonInteractingFermionicDevice(qml.devices.Device):
         self.__dict__.setdefault("_continuous_wires_cache", None)
         self.__dict__.setdefault("_batch_size", None)
         self.__dict__.setdefault("_wire_map", None)
+        self.__dict__.setdefault("_has_inferred_wires", self.__dict__.get("_wires") is None)
 
     def __copy__(self) -> "NonInteractingFermionicDevice":
         """Return a shallow copy whose gates do not write into the matrix of this device.
@@ -483,67 +495,17 @@ class NonInteractingFermionicDevice(qml.devices.Device):
         :param kwargs: Additional keyword arguments
         :return: None
         """
-        # A subclass that overrides apply_op is still called for every operation. The base one is
-        # skipped because it marks the matrix it returns as shared, which costs a copy per gate.
-        is_overridden = type(self).apply_op is not NonInteractingFermionicDevice.apply_op
-        apply_op = self.apply_op if is_overridden else self._apply_op
-        if self._wires is None:
-            ops = list(op_iterator)
-            all_wires = Wires.all_wires([op.wires for op in ops if len(op.wires) > 0])
-            assert len(all_wires) > 1, "At least two wires are required for this device."
-            self._wires = all_wires
-            self._setup_wire_dependent_state()
-            op_iterator = iter(ops)
-        n_ops = kwargs.get("n_ops", getattr(op_iterator, "__len__", lambda: None)())
-        total = n_ops or 0
-        self.initialize_p_bar(total=total, desc="Applying operations", unit="op")
-        self.apply_metadata["n_operations"] = self.apply_metadata.get("n_operations", 0)
-        for i, op in enumerate(op_iterator):
-            self.apply_metadata["n_operations"] = i + 1
-            self.p_bar_set_total(max(i + 1, total))
-            if isinstance(op, qml.Identity):
-                continue  # pragma: no cover
-            is_prep = self.apply_state_prep(op, index=i)
-            if is_prep:
-                continue
-            self._check_operation_against_barriers(op)
-            op = self.convert_op_to_supported(op)
-            op_list = self.contraction_strategy.get_next_operations(op)
-            for j, op_j in enumerate(op_list):
-                if op_j is None:
-                    continue
-                apply_op(op_j)
-                self.apply_metadata["n_contracted_operations"] = (
-                    self.apply_metadata.get("n_contracted_operations", 0) + 1
-                )
-                self.apply_metadata["percentage_contracted"] = (
-                    100 * (i + 1 - self.apply_metadata["n_contracted_operations"]) / (i + 1)
-                )
-            self.p_bar_set_n(i + 1)
-            self.p_bar_set_postfix_str(f"Compression: {self.apply_metadata.get('percentage_contracted', 0):.2f}%")
-            if kwargs.get("gc_op", False):
-                del op  # pragma: no cover
-
-        self.p_bar_set_total(self.apply_metadata["n_operations"])
-        last_op = self.contraction_strategy.get_reminding()
-        if last_op is not None:
-            apply_op(last_op)
-            self.apply_metadata["n_contracted_operations"] = self.apply_metadata.get("n_contracted_operations", 0) + 1
-        self.apply_metadata["percentage_contracted"] = (
-            100
-            * (self.apply_metadata["n_operations"] - self.apply_metadata.get("n_contracted_operations", 0))
-            / max(self.apply_metadata["n_operations"], 1)
-        )
-
-        self.p_bar_set_n(self.apply_metadata["n_operations"])
-        self.p_bar_set_postfix_str("Computing transition matrix")
-        if kwargs.get("cache_global_sptm", False):
-            self.apply_metadata["global_sptm"] = torch_utils.to_numpy(self.global_sptm.sptm_matrix())
-        self.p_bar_set_postfix_str(
-            f"Global Sptm matrix computed. Compression: {self.apply_metadata.get('percentage_contracted', 0):.2f}%"
-        )
-        self.close_p_bar()
-        return self
+        if not self._has_inferred_wires:
+            return self._apply_operations(op_iterator, **kwargs)
+        ops = list(op_iterator)
+        previous_state = self._extend_inferred_wires(Wires.all_wires([op.wires for op in ops if len(op.wires) > 0]))
+        try:
+            return self._apply_operations(ops, **kwargs)
+        except Exception:
+            if previous_state is not None:
+                # operations that are refused do not leave their wires on the device
+                self._restore_inferred_wires(previous_state)
+            raise
 
     def convert_op_to_supported(self, op: qml.operation.Operation) -> qml.operation.Operation:
         """
@@ -1695,6 +1657,155 @@ class NonInteractingFermionicDevice(qml.devices.Device):
         self.p_bar.update(*args, **kwargs)
         self.p_bar.refresh()
 
+    def _apply_operations(
+        self, op_iterator: Iterable[qml.operation.Operation], **kwargs
+    ) -> "NonInteractingFermionicDevice":
+        """Apply operations to the device, whose wires are known. See :meth:`apply_generator`.
+
+        :param op_iterator: The operations to apply.
+        :type op_iterator: Iterable[qml.operation.Operation]
+        :param kwargs: Additional keyword arguments.
+        :return: This device.
+        :rtype: NonInteractingFermionicDevice
+        """
+        # A subclass that overrides apply_op is still called for every operation. The base one is
+        # skipped because it marks the matrix it returns as shared, which costs a copy per gate.
+        is_overridden = type(self).apply_op is not NonInteractingFermionicDevice.apply_op
+        apply_op = self.apply_op if is_overridden else self._apply_op
+        n_ops = kwargs.get("n_ops", getattr(op_iterator, "__len__", lambda: None)())
+        total = n_ops or 0
+        self.initialize_p_bar(total=total, desc="Applying operations", unit="op")
+        self.apply_metadata["n_operations"] = self.apply_metadata.get("n_operations", 0)
+        for i, op in enumerate(op_iterator):
+            self.apply_metadata["n_operations"] = i + 1
+            self.p_bar_set_total(max(i + 1, total))
+            if isinstance(op, qml.Identity):
+                continue  # pragma: no cover
+            is_prep = self.apply_state_prep(op, index=i)
+            if is_prep:
+                continue
+            self._check_operation_against_barriers(op)
+            op = self.convert_op_to_supported(op)
+            op_list = self.contraction_strategy.get_next_operations(op)
+            for j, op_j in enumerate(op_list):
+                if op_j is None:
+                    continue
+                apply_op(op_j)
+                self.apply_metadata["n_contracted_operations"] = (
+                    self.apply_metadata.get("n_contracted_operations", 0) + 1
+                )
+                self.apply_metadata["percentage_contracted"] = (
+                    100 * (i + 1 - self.apply_metadata["n_contracted_operations"]) / (i + 1)
+                )
+            self.p_bar_set_n(i + 1)
+            self.p_bar_set_postfix_str(f"Compression: {self.apply_metadata.get('percentage_contracted', 0):.2f}%")
+            if kwargs.get("gc_op", False):
+                del op  # pragma: no cover
+
+        self.p_bar_set_total(self.apply_metadata["n_operations"])
+        last_op = self.contraction_strategy.get_reminding()
+        if last_op is not None:
+            apply_op(last_op)
+            self.apply_metadata["n_contracted_operations"] = self.apply_metadata.get("n_contracted_operations", 0) + 1
+        self.apply_metadata["percentage_contracted"] = (
+            100
+            * (self.apply_metadata["n_operations"] - self.apply_metadata.get("n_contracted_operations", 0))
+            / max(self.apply_metadata["n_operations"], 1)
+        )
+
+        self.p_bar_set_n(self.apply_metadata["n_operations"])
+        self.p_bar_set_postfix_str("Computing transition matrix")
+        if kwargs.get("cache_global_sptm", False):
+            self.apply_metadata["global_sptm"] = torch_utils.to_numpy(self.global_sptm.sptm_matrix())
+        self.p_bar_set_postfix_str(
+            f"Global Sptm matrix computed. Compression: {self.apply_metadata.get('percentage_contracted', 0):.2f}%"
+        )
+        self.close_p_bar()
+        return self
+
+    def _extend_inferred_wires(self, wires: Wires) -> Optional[Dict[str, Any]]:
+        """Add the wires of new operations to a device that was built without wires.
+
+        The added wires start in :math:`|0\\rangle`, and integer wires are kept in increasing order. The
+        state preparation and the operations applied so far are kept: they are extended to the new
+        register, on which they act as the identity on the added wires.
+
+        :param wires: The wires of the operations about to be applied.
+        :type wires: Wires
+        :return: The state to give to :meth:`_restore_inferred_wires` to remove the added wires, or
+            None when the device already has every wire.
+        :rtype: Optional[Dict[str, Any]]
+        """
+        all_wires = wires if self._wires is None else Wires.all_wires([self._wires, wires])
+        if self._wires is not None and len(all_wires) == len(self._wires):
+            return None
+        assert len(all_wires) > 1, "At least two wires are required for this device."
+        self._materialize_global_sptm()
+        previous_state = {name: getattr(self, name) for name in self._WIRE_DEPENDENT_ATTRIBUTES}
+        try:
+            self._set_inferred_wires(all_wires)
+            if previous_state["_wires"] is None:
+                return previous_state
+            previous_state_prep_op = previous_state["_state_prep_op"]
+            if isinstance(previous_state_prep_op, GaussianStatePrepBase):
+                self._state_prep_op = previous_state_prep_op.to_wires(self.wires)
+            elif previous_state_prep_op is not None:
+                self._state_prep_op = previous_state_prep_op
+            previous_global_sptm = previous_state["_global_sptm"]
+            if previous_global_sptm is not None:
+                previous_continuous_wires = SingleParticleTransitionMatrixOperation.make_wires_continuous(
+                    previous_state["_wires"]
+                )
+                padded = SingleParticleTransitionMatrixOperation(
+                    previous_global_sptm.single_particle_transition_matrix, wires=previous_continuous_wires
+                ).pad(self._continuous_wires)
+                self._global_sptm = SingleParticleTransitionMatrixOperation(
+                    padded.single_particle_transition_matrix, wires=self.wires
+                )
+        except Exception:
+            self._restore_inferred_wires(previous_state)
+            raise
+        self._clear_derived_results()
+        return previous_state
+
+    def _restore_inferred_wires(self, previous_state: Dict[str, Any]) -> None:
+        """Bring the device back to the wires and the state it had before :meth:`_extend_inferred_wires`.
+
+        The operations applied since then are dropped.
+
+        :param previous_state: The state returned by :meth:`_extend_inferred_wires`.
+        :type previous_state: Dict[str, Any]
+        :return: None
+        """
+        for name, value in previous_state.items():
+            setattr(self, name, value)
+        self._records.clear()
+        self.contraction_strategy.reset()
+        self._clear_derived_results()
+
+    def _set_inferred_wires(self, wires: Wires) -> None:
+        """Set the wires of a device that was built without wires, integer wires in increasing order.
+
+        :param wires: The wires of the device.
+        :type wires: Wires
+        :return: None
+        """
+        if all(isinstance(label, (int, np.integer)) for label in wires):
+            wires = Wires(sorted(wires.tolist()))
+        self._wires = wires
+        self._setup_wire_dependent_state()
+
+    def _clear_derived_results(self) -> None:
+        """Drop the results computed from the state of the device: they do not hold for a new state.
+
+        :return: None
+        """
+        self.transition_matrix = None
+        self._star_state = None
+        self._star_probability = None
+        self._samples = None
+        self._samples_bases = {}
+
     def _setup_wire_dependent_state(self) -> None:
         """Initialize wire-dependent attributes from the current ``_wires``.
 
@@ -1980,8 +2091,10 @@ class NonInteractingFermionicDevice(qml.devices.Device):
         self._current_shots = circuit.shots.total_shots
         if self._wires is None:
             assert len(circuit.wires) > 1, "At least two wires are required for this device."
-            self._wires = circuit.wires
-            self._setup_wire_dependent_state()
+            self._set_inferred_wires(circuit.wires)
+        elif self._has_inferred_wires and len(circuit.wires) > 1 and set(self._wires) != set(circuit.wires):
+            # every circuit starts from a reset device, so the device takes the wires of the circuit
+            self._set_inferred_wires(circuit.wires)
         self.reset()
         self.apply_generator(iter(circuit.operations))
         if self._current_shots is not None:
