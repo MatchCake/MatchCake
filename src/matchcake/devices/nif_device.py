@@ -53,6 +53,7 @@ from ..utils import (
 from ..utils.covariance_matrix_toolbox import CovarianceMatrixToolbox
 from ..utils.math import (
     complex_dtype_name_like,
+    convert_and_cast_like,
     convert_like_and_cast_to,
     fermionic_operator_matmul,
 )
@@ -741,10 +742,16 @@ class NonInteractingFermionicDevice(qml.devices.Device):
 
         A product state preparation (:class:`~pennylane.BasisState` or
         :class:`~matchcake.operations.state_preparation.ProductState`) is extended to the device wires in
-        the device wire order, so it can act on part of the wires or list them in any order. The other
-        wires start in :math:`|0\rangle`. A
+        the device wire order, so it can act on part of the wires or list them in any order. A
         :class:`~matchcake.operations.state_preparation.GaussianStatePrep` can also act on part of the
         wires, which it must list in the device wire order.
+
+        The wires that the operation does not act on keep their current state, which is
+        :math:`|0\rangle` after a reset. Successive state preparations on different wires are therefore
+        combined. When the other wires are not in :math:`|0\rangle` and the two states are not both
+        product states without gates in between, the operation must act on wires that follow each other
+        in the device wire order. The operations applied so far are then held by the new initial state,
+        which can have gate barriers, see :attr:`barriers`.
 
         :param operation: The operation to apply
         :type operation: qml.operation.Operation
@@ -763,11 +770,17 @@ class NonInteractingFermionicDevice(qml.devices.Device):
         if isinstance(operation, BasisState):
             operation = ProductState.from_basis_state(operation)
         if isinstance(operation, GaussianStatePrepBase) and self._wires is not None:
-            self._state_prep_op = operation.to_wires(self.wires)
+            self._state_prep_op = self._state_prep_on_device_wires(operation)
         elif isinstance(operation, StatePrepBase):
             self._state_prep_op = operation
         else:
             is_applied = False
+        if is_applied:
+            # The samples and the star state of the previous state are no longer the ones of the device.
+            self._samples = None
+            self._samples_bases = {}
+            self._star_state = None
+            self._star_probability = None
         return is_applied
 
     def analytic_probability(self, wires: Optional[Union[Wires, List[int]]] = None) -> TensorLike:
@@ -1547,16 +1560,7 @@ class NonInteractingFermionicDevice(qml.devices.Device):
 
         :return: None
         """
-        self._global_sptm = None
-        self._records.clear()
-        self._batch_size = None
-        self._batched = False
-        self._transition_matrix = None
-        self._lookup_table = None
-        self._star_state = None
-        self._star_probability = None
-        self._samples = None
-        self._samples_bases = {}
+        self._forget_applied_operations()
         self.apply_metadata = defaultdict()
         self.contraction_strategy.reset()
         if self._wires is not None:
@@ -1715,6 +1719,193 @@ class NonInteractingFermionicDevice(qml.devices.Device):
             f"Got {self.majorana_getter.n} instead."
         )
         self._state_prep_op = ProductState.from_basis_state(np.zeros(self.num_wires, dtype=int), wires=self.wires)
+
+    def _forget_applied_operations(self) -> None:
+        """Drop the operations applied so far and everything computed from them.
+
+        The initial state is left as it is.
+
+        :return: None
+        """
+        self._global_sptm = None
+        self._records.clear()
+        self._batch_size = None
+        self._batched = False
+        self._transition_matrix = None
+        self._lookup_table = None
+        self._star_state = None
+        self._star_probability = None
+        self._samples = None
+        self._samples_bases = {}
+
+    def _state_prep_on_device_wires(self, operation: GaussianStatePrepBase) -> GaussianStatePrepBase:
+        r"""
+        Return the state of the device wires once ``operation`` has prepared its wires.
+
+        The wires that ``operation`` does not act on keep their current state, which is
+        :math:`|0\rangle` after a reset. The result is exact in the cases below, and the others are
+        refused:
+
+        - both the current state and ``operation`` are product states and no gate has been applied:
+          the amplitudes of the wires of ``operation`` are replaced;
+        - the other wires are in :math:`|0\rangle`: ``operation`` is extended to the device wires, and
+          the operations applied so far are dropped;
+        - the wires of ``operation`` follow each other in the device wire order: the current state is
+          reduced to the other wires and combined with ``operation``, see
+          :meth:`_combined_gaussian_state`.
+
+        :param operation: The state preparation to apply.
+        :type operation: GaussianStatePrepBase
+        :return: The state preparation on the device wires.
+        :rtype: GaussianStatePrepBase
+        :raises ValueError: If ``operation`` acts on a wire that is not a wire of the device.
+        :raises DeviceError: If the state of the other wires cannot be kept.
+        """
+        current = self._state_prep_op
+        has_unknown_wires = any(wire not in self.wires for wire in operation.wires)
+        if has_unknown_wires or len(operation.wires) == len(self.wires):
+            return operation.to_wires(self.wires)
+        if not isinstance(current, GaussianStatePrepBase):
+            return operation.to_wires(self.wires)
+        has_gates = self._global_sptm is not None or len(self._records) > 0
+        if isinstance(current, ProductState) and isinstance(operation, ProductState) and not has_gates:
+            return self._combined_product_state(current, operation)
+        kept_positions = [index for index, wire in enumerate(self.wires) if wire not in operation.wires]
+        if self._are_wires_in_zero_state(kept_positions):
+            state_prep = operation.to_wires(self.wires)
+            self._forget_applied_operations()
+            return state_prep
+        return self._combined_gaussian_state(operation)
+
+    def _are_wires_in_zero_state(self, wire_indices: Sequence[int]) -> bool:
+        r"""
+        Tell whether the wires at the given positions are in :math:`|0\rangle` in the current state.
+
+        A wire is in :math:`|0\rangle` exactly when :math:`\langle Z \rangle = 1`, which is read on the
+        covariance matrix since :math:`Z_k = -i c_{2k} c_{2k+1}` holds no Jordan-Wigner string. The
+        wire is then in a pure state, so it is not correlated with the other wires.
+
+        :param wire_indices: Positions of the wires in the device wire order.
+        :type wire_indices: Sequence[int]
+        :return: ``True`` when every given wire is in :math:`|0\rangle`, for every element of a batch.
+        :rtype: bool
+        """
+        positions = np.asarray(wire_indices, dtype=int)
+        covariance_matrix = self.covariance_matrix  # (..., 2n, 2n)
+        z_blocks = covariance_matrix[..., 2 * positions, 2 * positions + 1]  # type: ignore[index]
+        z_expvals = torch_utils.to_numpy(z_blocks)
+        vacuum = torch_utils.to_numpy(CovarianceMatrixToolbox.from_polarizations(np.ones(1)))[0, 1]
+        return bool(np.allclose(z_expvals, vacuum, atol=ProductState.ATOL))
+
+    def _combined_product_state(self, current: ProductState, operation: ProductState) -> ProductState:
+        r"""
+        Return the product state ``current`` with the amplitudes of the wires of ``operation`` replaced.
+
+        Gradients flow through the amplitudes of both states.
+
+        :param current: The product state of the device wires.
+        :type current: ProductState
+        :param operation: The product state to prepare on part of the device wires.
+        :type operation: ProductState
+        :return: The product state on the device wires.
+        :rtype: ProductState
+        """
+        current_amplitudes = current.data[0]  # (..., n, 2)
+        new_amplitudes = operation.data[0]  # (..., k, 2)
+        dtype_names = [qml.math.get_dtype_name(current_amplitudes), qml.math.get_dtype_name(new_amplitudes)]
+        # The amplitudes of the two states are brought to the higher of their precisions.
+        dtype_name = "complex128" if "complex128" in dtype_names else dtype_names[1]
+        if isinstance(current_amplitudes, torch.Tensor) and not isinstance(new_amplitudes, torch.Tensor):
+            new_amplitudes = qml.math.convert_like(new_amplitudes, current_amplitudes)
+        else:
+            current_amplitudes = qml.math.convert_like(current_amplitudes, new_amplitudes)
+        current_amplitudes = qml.math.cast(current_amplitudes, dtype_name)
+        new_amplitudes = qml.math.cast(new_amplitudes, dtype_name)
+        batch_shape = np.broadcast_shapes(
+            tuple(qml.math.shape(current_amplitudes))[:-2], tuple(qml.math.shape(new_amplitudes))[:-2]
+        )
+        per_wire = [
+            new_amplitudes[..., operation.wires.index(wire), :]
+            if wire in operation.wires
+            else current_amplitudes[..., position, :]
+            for position, wire in enumerate(self.wires)
+        ]
+        per_wire = [qml.math.broadcast_to(amplitudes, batch_shape + (2,)) for amplitudes in per_wire]
+        return ProductState(qml.math.stack(per_wire, axis=-2), wires=self.wires, validate_norm=False)
+
+    def _combined_gaussian_state(self, operation: GaussianStatePrepBase) -> GaussianStatePrep:
+        r"""
+        Return the current state with a contiguous block of the device wires prepared by ``operation``.
+
+        The current state, with the operations applied so far, is reduced to the other wires. The
+        operations are then dropped, since the returned state holds their effect. The covariance
+        matrix of the returned state holds the one of the reduced state and the one of ``operation``,
+        without entries between them. The Majorana operators of a wire hold the parity of the wires
+        before it, so this is the state of the qubits for the Pauli words that the barriers allow:
+
+        - the reduced state brings its barriers, among them one before the first kept wire that
+          follows the wires of ``operation`` when wires are kept on both sides;
+        - when wires are kept before the ones of ``operation`` and the state of ``operation`` has a
+          displacement vector, it is dropped, a barrier is put before its first wire and the state is
+          marked with
+          :attr:`~matchcake.operations.state_preparation.GaussianStatePrepBase.odd_part_dropped`.
+
+        :param operation: The state preparation to apply on a contiguous block of the device wires.
+        :type operation: GaussianStatePrepBase
+        :return: The state preparation on the device wires.
+        :rtype: GaussianStatePrep
+        :raises DeviceError: If the wires of ``operation`` are not contiguous in the device wire order.
+        """
+        new_positions = sorted(self.wires.index(wire) for wire in operation.wires)
+        if not CovarianceMatrixToolbox.are_wires_contiguous(new_positions):
+            raise DeviceError(
+                f"{operation.name} on the wires {operation.wires.tolist()} cannot be applied on a {self.name} "
+                f"device whose other wires are not in the zero state: a state preparation that keeps the "
+                f"state of the other wires must act on wires that follow each other in the device wire "
+                f"order ({self.wires.tolist()}), unless both states are product states. Reset the device to "
+                f"start the other wires in the zero state."
+            )
+        kept_positions = [position for position in range(len(self.wires)) if position not in new_positions]
+        kept_wires = [self.wires[position] for position in kept_positions]
+        operation = operation.to_wires([self.wires[position] for position in new_positions])
+        kept_state = self.reduced_state(kept_wires, reduced_wires=kept_wires)
+        covariance_matrix = CovarianceMatrixToolbox.insert_modes(
+            kept_state.covariance_matrix, operation.covariance_matrix, new_positions
+        )
+        barriers = {kept_positions[barrier] for barrier in kept_state.barriers}
+        barriers.update(new_positions[barrier] for barrier in operation.barriers)
+        odd_part_dropped = kept_state.odd_part_dropped or operation.odd_part_dropped
+        displaced_state, displaced_positions = None, kept_positions
+        if kept_state.is_displaced():
+            displaced_state = kept_state
+        if operation.is_displaced() and new_positions[0] > 0:
+            barriers.add(new_positions[0])
+            odd_part_dropped = True
+        elif operation.is_displaced():
+            # The reduced state of the wires that follow has no displacement vector.
+            displaced_state, displaced_positions = operation, new_positions
+        displacement_vector = None
+        if displaced_state is not None:
+            indices = CovarianceMatrixToolbox.majorana_indices(displaced_positions)
+            embedding = np.zeros((2 * len(self.wires), len(indices)))
+            embedding[indices, np.arange(len(indices))] = 1.0
+            block_displacement = displaced_state.displacement_vector  # (..., 2k)
+            embedding = convert_and_cast_like(embedding, block_displacement)
+            displacement_vector = qml.math.einsum("ai,...i->...a", embedding, block_displacement)
+            batch_shape = np.broadcast_shapes(
+                tuple(qml.math.shape(covariance_matrix))[:-2], tuple(qml.math.shape(displacement_vector))[:-1]
+            )
+            displacement_vector = qml.math.broadcast_to(displacement_vector, batch_shape + (2 * len(self.wires),))
+        state_prep = GaussianStatePrep(
+            covariance_matrix,
+            wires=self.wires,
+            validate=False,
+            displacement_vector=displacement_vector,
+            barriers=sorted(barriers),
+            odd_part_dropped=odd_part_dropped,
+        )
+        self._forget_applied_operations()
+        return state_prep
 
     def _asarray(self, x: TensorLike, dtype: Any = None) -> TensorLike:
         r"""

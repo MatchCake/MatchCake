@@ -178,6 +178,63 @@ class CovarianceMatrixToolbox:
         return covariance_matrix[..., indices[:, None], indices[None, :]]  # type: ignore[index]
 
     @staticmethod
+    def insert_modes(
+        covariance_matrix: TensorLike,
+        inserted_covariance_matrix: TensorLike,
+        wire_indices: Union[Sequence[int], np.ndarray],
+    ) -> TensorLike:
+        r"""
+        Return the covariance matrix of a larger register that holds two uncorrelated blocks of modes.
+
+        The modes of ``inserted_covariance_matrix`` take the positions ``wire_indices`` of the new
+        register, and the modes of ``covariance_matrix`` take the other positions, in their order. The
+        entries between the two blocks are zero. With the inserted modes after the other ones, the
+        result is the direct sum of the two matrices.
+
+        :param covariance_matrix: Covariance matrix of shape ``(..., 2n, 2n)``.
+        :type covariance_matrix: TensorLike
+        :param inserted_covariance_matrix: Covariance matrix of the inserted modes, shape
+            ``(..., 2k, 2k)``. Its batch dimensions are broadcast with the ones of ``covariance_matrix``.
+        :type inserted_covariance_matrix: TensorLike
+        :param wire_indices: Positions of the inserted modes in the new register, shape ``(k,)``.
+        :type wire_indices: Union[Sequence[int], np.ndarray]
+        :return: Covariance matrix of shape ``(..., 2(n + k), 2(n + k))`` in the real dtype of
+            ``covariance_matrix``. It is a torch tensor when one of the inputs is, and in the backend of
+            ``covariance_matrix`` otherwise.
+        :rtype: TensorLike
+        :raises ValueError: If the positions are not distinct positions of the new register, one for each
+            inserted mode.
+        """
+        kept_t = CovarianceMatrixToolbox._as_real_torch(covariance_matrix)
+        inserted_t = CovarianceMatrixToolbox._as_real_torch(inserted_covariance_matrix)
+        is_kept_torch = isinstance(covariance_matrix, torch.Tensor)
+        if not is_kept_torch:
+            kept_t = kept_t.to(inserted_t.device)
+        inserted_t = inserted_t.to(dtype=kept_t.dtype, device=kept_t.device)
+        n_wires = (kept_t.shape[-1] + inserted_t.shape[-1]) // 2
+        inserted_positions = np.asarray(wire_indices, dtype=int).reshape(-1)
+        is_valid = (
+            2 * inserted_positions.size == inserted_t.shape[-1]
+            and len(set(inserted_positions.tolist())) == inserted_positions.size
+            and all(0 <= position < n_wires for position in inserted_positions.tolist())
+        )
+        if not is_valid:
+            raise ValueError(
+                f"The inserted modes need {inserted_t.shape[-1] // 2} distinct positions in a register of "
+                f"{n_wires} wires, got {inserted_positions.tolist()}."
+            )
+        kept_positions = np.setdiff1d(np.arange(n_wires), inserted_positions)
+        kept_indices = CovarianceMatrixToolbox.majorana_indices(kept_positions)
+        inserted_indices = CovarianceMatrixToolbox.majorana_indices(inserted_positions)
+        batch_shape = torch.broadcast_shapes(kept_t.shape[:-2], inserted_t.shape[:-2])
+        result = kept_t.new_zeros(tuple(batch_shape) + (2 * n_wires, 2 * n_wires))
+        result[..., kept_indices[:, None], kept_indices[None, :]] = kept_t
+        result[..., inserted_indices[:, None], inserted_indices[None, :]] = inserted_t
+        is_inserted_torch = isinstance(inserted_covariance_matrix, torch.Tensor)
+        like = inserted_covariance_matrix if is_inserted_torch and not is_kept_torch else covariance_matrix
+        return CovarianceMatrixToolbox._convert_real_like(result, like, kept_t)
+
+    @staticmethod
     def mode_polarizations(covariance_matrix: TensorLike) -> TensorLike:
         r"""
         Return the magnitudes :math:`|\lambda_j|` of the normal-mode polarizations of a covariance matrix.
