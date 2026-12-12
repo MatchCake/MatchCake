@@ -632,3 +632,65 @@ class TestCovarianceMatrixToolbox:
             atol=ATOL_MATRIX_COMPARISON,
             rtol=0,
         )
+
+    def test_insert_modes_after_the_others_is_the_covariance_of_a_tensor_product(self):
+        left = self.random_covariance(2, TEST_SEED)
+        right = self.random_covariance(1, TEST_SEED + 1)
+
+        result = CovarianceMatrixToolbox.insert_modes(left, right, [2])
+
+        expected = CovarianceMatrixToolbox.from_density_matrix(
+            np.kron(CovarianceMatrixToolbox.to_density_matrix(left), CovarianceMatrixToolbox.to_density_matrix(right))
+        )
+        assert isinstance(result, np.ndarray)
+        np.testing.assert_allclose(result, expected, atol=ATOL_MATRIX_COMPARISON, rtol=RTOL_MATRIX_COMPARISON)
+
+    @pytest.mark.parametrize("wire_indices", [[0, 1], [1, 2], [3, 4], [0, 4], [3, 1]])
+    def test_insert_modes_puts_each_block_on_its_wires(self, wire_indices):
+        kept = self.random_covariance(3, TEST_SEED)
+        inserted = self.random_covariance(2, TEST_SEED + 1)
+        kept_indices = [index for index in range(5) if index not in wire_indices]
+
+        result = CovarianceMatrixToolbox.insert_modes(kept, inserted, wire_indices)
+
+        np.testing.assert_allclose(CovarianceMatrixToolbox.reduce(result, kept_indices), kept)
+        np.testing.assert_allclose(CovarianceMatrixToolbox.reduce(result, wire_indices), inserted)
+        np.testing.assert_allclose(result, -result.T, atol=ATOL_MATRIX_COMPARISON)
+        np.testing.assert_allclose(np.abs(result).sum(), np.abs(kept).sum() + np.abs(inserted).sum())
+
+    @pytest.mark.parametrize("kept_batch, inserted_batch", [(3, None), (None, 3), (3, 3)])
+    def test_insert_modes_broadcasts_the_batch_dimensions(self, kept_batch, inserted_batch):
+        kept = self.random_covariance(2, TEST_SEED, batch_size=kept_batch)
+        inserted = self.random_covariance(1, TEST_SEED + 1, batch_size=inserted_batch)
+
+        result = CovarianceMatrixToolbox.insert_modes(kept, inserted, [1])
+
+        assert result.shape == (3, 6, 6)
+        np.testing.assert_allclose(CovarianceMatrixToolbox.reduce(result, [0, 2]), np.broadcast_to(kept, (3, 4, 4)))
+        np.testing.assert_allclose(CovarianceMatrixToolbox.reduce(result, [1]), np.broadcast_to(inserted, (3, 2, 2)))
+
+    @pytest.mark.parametrize("torch_side", ["kept", "inserted", "both"])
+    def test_insert_modes_is_a_torch_tensor_when_an_input_is(self, torch_side):
+        kept = self.random_covariance(2, TEST_SEED).astype(np.float32)
+        inserted = self.random_covariance(1, TEST_SEED + 1)
+        if torch_side in ("kept", "both"):
+            kept = torch.tensor(kept, requires_grad=True)
+        if torch_side in ("inserted", "both"):
+            inserted = torch.tensor(inserted, requires_grad=True)
+
+        result = CovarianceMatrixToolbox.insert_modes(kept, inserted, [0])
+        result.sum().backward()
+
+        assert isinstance(result, torch.Tensor)
+        assert result.dtype == torch.float32
+        for tensor in (kept, inserted):
+            if isinstance(tensor, torch.Tensor):
+                torch.testing.assert_close(tensor.grad, torch.ones_like(tensor))
+
+    @pytest.mark.parametrize("wire_indices", [[0], [0, 0], [0, 5], [-1, 2]])
+    def test_insert_modes_rejects_invalid_positions(self, wire_indices):
+        kept = self.random_covariance(3, TEST_SEED)
+        inserted = self.random_covariance(2, TEST_SEED + 1)
+
+        with pytest.raises(ValueError, match="distinct positions"):
+            CovarianceMatrixToolbox.insert_modes(kept, inserted, wire_indices)
