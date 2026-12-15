@@ -41,7 +41,7 @@ class TestNonInteractingFermionicDeviceGaussianStateGradients:
         "expval": lambda: qml.expval(qml.X(1) @ qml.X(2) + 0.5 * qml.Z(0) @ qml.Z(3)),
         "probs": lambda: qml.probs(wires=[0, 1]),
         "covariance_matrix": lambda: mc.covariance_matrix(wires=KEPT_WIRES),
-        "fermionic_covariance_matrix": lambda: mc.covariance_matrix(wires=[0, 2], gate_barrier=False),
+        "fermionic_covariance_matrix": lambda: mc.covariance_matrix(wires=[0, 2], fswap_routing=True),
         "vn_entropy": lambda: qml.vn_entropy(wires=KEPT_WIRES),
         "purity": lambda: qml.purity(wires=KEPT_WIRES),
         "density_matrix": lambda: qml.density_matrix(wires=KEPT_WIRES),

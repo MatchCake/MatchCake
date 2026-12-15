@@ -327,8 +327,7 @@ class TestNonInteractingFermionicDeviceGateBarriers:
     def test_a_forbidden_word_differs_without_the_barrier(self, is_displaced):
         device, state = self.prepare(5, is_displaced)
         kept_wires = [0, 2, 3]
-        with pytest.warns(UserWarning, match="without gate barriers"):
-            unprotected_state = device.reduced_state(kept_wires, gate_barrier=False)
+        unprotected_state = device.reduced_state(kept_wires, fswap_routing=True)
         assert unprotected_state.barriers == ()
         unprotected_device = mc.NonInteractingFermionicDevice(wires=3)
         unprotected_device.apply([unprotected_state])
@@ -347,8 +346,7 @@ class TestNonInteractingFermionicDeviceGateBarriers:
         kept_wires = [0, 2, 3]
         gate = CompRxRx(np.array([0.7, -0.4]), wires=[0, 1])
         state = self.apply_gates(state, [gate], kept_wires)
-        with pytest.warns(UserWarning, match="without gate barriers"):
-            unprotected_state = device.reduced_state(kept_wires, gate_barrier=False)
+        unprotected_state = device.reduced_state(kept_wires, fswap_routing=True)
         unprotected_device = mc.NonInteractingFermionicDevice(wires=3)
         unprotected_device.apply([unprotected_state, gate])
         difference = np.abs(
@@ -369,7 +367,7 @@ class TestNonInteractingFermionicDeviceGateBarriers:
         device, _ = self.prepare(n_wires, is_displaced)
         with warnings.catch_warnings():
             warnings.simplefilter("ignore", UserWarning)
-            unprotected_state = device.reduced_state(kept_wires, gate_barrier=False)
+            unprotected_state = device.reduced_state(kept_wires, fswap_routing=True)
         device.apply(self.fswaps_to_the_end(n_wires, kept_wires))
         with warnings.catch_warnings():
             warnings.simplefilter("error", UserWarning)
@@ -401,7 +399,7 @@ class TestNonInteractingFermionicDeviceGateBarriers:
         needs_a_barrier = bool(device.reduced_state(kept_wires).barriers)
         with warnings.catch_warnings():
             warnings.simplefilter("ignore", UserWarning)
-            unprotected_state = device.reduced_state(kept_wires, gate_barrier=False)
+            unprotected_state = device.reduced_state(kept_wires, fswap_routing=True)
         untouched_state = state
         for removed_wire in sorted(set(range(n_wires)) - set(kept_wires)):
             for kept_wire in kept_wires:
@@ -720,10 +718,10 @@ class TestNonInteractingFermionicDeviceGateBarriers:
         device, _ = self.prepare(6, False)
         first_device = mc.NonInteractingFermionicDevice(wires=5)
         first_device.apply([device.reduced_state([0, 1, 3, 4, 5])])
-        with pytest.raises(ValueError, match="gate_barrier=False"):
+        with pytest.raises(ValueError, match="fswap_routing=True"):
             first_device.reduced_covariance_matrix([1, 2])
         with pytest.warns(UserWarning, match="without gate barriers"):
-            covariance = first_device.reduced_covariance_matrix([1, 2], gate_barrier=False)
+            covariance = first_device.reduced_covariance_matrix([1, 2], fswap_routing=True)
         np.testing.assert_allclose(
             covariance,
             qml.math.toarray(first_device.covariance_matrix)[2:6, 2:6],
@@ -734,8 +732,7 @@ class TestNonInteractingFermionicDeviceGateBarriers:
             warnings.simplefilter("error")
             first_device.reduced_covariance_matrix([0, 1])
             first_device.reduced_covariance_matrix([2, 3, 4])
-        with pytest.warns(UserWarning, match="without gate barriers"):
-            assert first_device.reduced_state([0, 1, 2], gate_barrier=False).barriers == ()
+        assert first_device.reduced_state([0, 1, 2], fswap_routing=True).barriers == (2,)
 
     @pytest.mark.parametrize("is_displaced", [False, True])
     def test_fresh_wires_enter_the_place_of_removed_wires(self, is_displaced):
@@ -839,9 +836,9 @@ class TestNonInteractingFermionicDeviceGateBarriers:
         fresh_wires = device.reduced_state([0, 1])
         assert fresh_wires.barriers == ()
         assert not fresh_wires.odd_part_dropped
-        with pytest.warns(UserWarning, match="without gate barriers"):
-            unprotected = device.reduced_state([2, 3], gate_barrier=False)
-        assert not unprotected.odd_part_dropped
+        routed = device.reduced_state([2, 3], fswap_routing=True)
+        assert routed.barriers == (0,)
+        assert routed.odd_part_dropped
 
     def test_inherited_barrier_of_a_displaced_state_becomes_a_leading_barrier(self):
         device, _ = self.prepare(5, True)

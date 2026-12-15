@@ -29,8 +29,8 @@ class CovarianceMatrixToolbox:
     Every method takes tensors with arbitrary leading batch dimensions and returns its result in the
     backend of its input.
 
-    :cvar FERMIONIC_REDUCTION_WARNING: Message of the warning raised when a reduced state is requested
-        without its gate barriers.
+    :cvar FERMIONIC_REDUCTION_WARNING: Message of the warning raised when a reduced covariance matrix
+        is returned without the gate barriers of the state it comes from.
     """
 
     FERMIONIC_REDUCTION_WARNING = (

@@ -1,4 +1,3 @@
-import warnings
 from typing import Optional
 
 import pennylane as qml
@@ -17,15 +16,21 @@ class CovarianceMatrixMP(StateMeasurement):
 
     :param wires: The wires to keep. ``None`` keeps all the wires of the device.
     :type wires: Optional[Wires]
-    :param gate_barrier: Whether to refuse the wires for which the covariance matrix alone, without gate
-        barriers, would describe the reduced state of the fermionic modes and not of the qubits.
-    :type gate_barrier: bool
+    :param fswap_routing: Whether to return the covariance matrix of the wires for which it describes the
+        reduced state of the fermionic modes and not of the qubits. ``None`` takes the value given to the
+        device, and ``False`` on a dense simulator.
+    :type fswap_routing: Optional[bool]
     """
 
     _shortname = "covariance_matrix"
 
-    def __init__(self, wires: Optional[Wires] = None, gate_barrier: bool = True):
-        self.gate_barrier = bool(gate_barrier)
+    def __init__(
+        self,
+        wires: Optional[Wires] = None,
+        *,
+        fswap_routing: Optional[bool] = None,
+    ):
+        self.fswap_routing = None if fswap_routing is None else bool(fswap_routing)
         super().__init__(wires=wires)
 
     def __str__(self) -> str:
@@ -45,16 +50,14 @@ class CovarianceMatrixMP(StateMeasurement):
         wire_order = Wires(wire_order)
         wire_indices = wire_order.indices(self.wires) if self.wires else list(range(len(wire_order)))
         CovarianceMatrixToolbox.validate_reduced_wire_indices(wire_indices, allow_gaps=True)
-        if not CovarianceMatrixToolbox.are_wires_contiguous(wire_indices):
-            if self.gate_barrier:
-                raise ValueError(
-                    f"The kept wires (register positions {list(wire_indices)}) are not a contiguous block "
-                    f"listed in register order. A covariance matrix cannot carry the gate barriers that the "
-                    f"removed wires leave between them. Use matchcake.reduced_state on nif.qubit to get the "
-                    f"reduced state with its barriers, or pass gate_barrier=False to get the covariance "
-                    f"matrix of the reduced state of the fermionic modes."
-                )
-            warnings.warn(CovarianceMatrixToolbox.FERMIONIC_REDUCTION_WARNING, UserWarning, stacklevel=2)
+        if not CovarianceMatrixToolbox.are_wires_contiguous(wire_indices) and not self.fswap_routing:
+            raise ValueError(
+                f"The kept wires (register positions {list(wire_indices)}) are not a contiguous block "
+                f"listed in register order. A covariance matrix cannot carry the gate barriers that the "
+                f"removed wires leave between them. Use matchcake.reduced_state on nif.qubit to get the "
+                f"reduced state with its barriers, or pass fswap_routing=True to get the covariance "
+                f"matrix of the reduced state of the fermionic modes."
+            )
         return CovarianceMatrixToolbox.reduce(CovarianceMatrixToolbox.from_density_matrix(density_matrix), wire_indices)
 
     def process_state(self, state: TensorLike, wire_order: Wires) -> TensorLike:
@@ -85,12 +88,12 @@ class CovarianceMatrixMP(StateMeasurement):
         return 2 * n_wires, 2 * n_wires
 
     def _flatten(self):
-        metadata = (("wires", self.raw_wires), ("gate_barrier", self.gate_barrier))
+        metadata = (("wires", self.raw_wires), ("fswap_routing", self.fswap_routing))
         return (None, None), metadata
 
     @property
     def hash(self) -> int:
-        fingerprint = (self.__class__.__name__, tuple(self.wires.tolist()), self.gate_barrier)
+        fingerprint = (self.__class__.__name__, tuple(self.wires.tolist()), self.fswap_routing)
         return hash(fingerprint)
 
     @property
@@ -98,7 +101,11 @@ class CovarianceMatrixMP(StateMeasurement):
         return float
 
 
-def covariance_matrix(wires: Optional[WiresLike] = None, gate_barrier: bool = True) -> CovarianceMatrixMP:
+def covariance_matrix(
+    wires: Optional[WiresLike] = None,
+    *,
+    fswap_routing: Optional[bool] = None,
+) -> CovarianceMatrixMP:
     r"""
     Majorana covariance matrix of the state on a subset of the wires, the other wires being traced out.
 
@@ -130,18 +137,20 @@ def covariance_matrix(wires: Optional[WiresLike] = None, gate_barrier: bool = Tr
     strings of the kept Majorana operators run through the removed wires, and the principal submatrix
     describes the reduced state of the fermionic modes, which is not the reduced state of the qubits.
     A matrix cannot carry the gate barriers that make this safe: use :func:`matchcake.reduced_state` to
-    get the reduced state with its barriers, or pass ``gate_barrier=False`` to get the covariance matrix
-    of the fermionic reduced state, with a warning.
+    get the reduced state with its barriers, or pass ``fswap_routing=True`` to get the covariance matrix
+    of the fermionic reduced state, which is the one of the circuit in which the removed wires are first
+    moved to the end of the register with fSWAP gates.
 
     The measurement is analytic, differentiable, and supported by ``nif.qubit`` as well as by the dense
     simulators (``default.qubit``, ``default.mixed``).
 
     :param wires: The wires to keep. ``None`` keeps all the wires of the device.
     :type wires: Optional[WiresLike]
-    :param gate_barrier: Whether to refuse kept wires that are not a contiguous block in register order.
-        With ``False``, the covariance matrix of the fermionic reduced state is returned for them.
-    :type gate_barrier: bool
+    :param fswap_routing: Whether to return the covariance matrix of the fermionic reduced state for kept
+        wires that are not a contiguous block in register order, which are refused otherwise. Defaults to
+        the value given to the device, and to ``False`` on a dense simulator.
+    :type fswap_routing: Optional[bool]
     :return: The measurement process, of result shape ``(2k, 2k)`` for ``k`` kept wires.
     :rtype: CovarianceMatrixMP
     """
-    return CovarianceMatrixMP(wires=None if wires is None else Wires(wires), gate_barrier=gate_barrier)
+    return CovarianceMatrixMP(wires=None if wires is None else Wires(wires), fswap_routing=fswap_routing)
