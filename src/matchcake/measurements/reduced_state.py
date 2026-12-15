@@ -17,16 +17,22 @@ class ReducedStateMP(StateMeasurement):
     :param reduced_wires: Wire labels of the returned state preparation. ``None`` labels them
         ``range(k)`` for ``k`` kept wires.
     :type reduced_wires: Optional[Wires]
-    :param gate_barrier: Whether the returned state preparation carries the gate barriers left by the
-        removed wires.
-    :type gate_barrier: bool
+    :param fswap_routing: Whether the removed wires are moved with fSWAP gates so that they leave no gate
+        barrier. ``None`` takes the value given to the device.
+    :type fswap_routing: Optional[bool]
     """
 
     _shortname = "reduced_state"
 
-    def __init__(self, wires: Optional[Wires] = None, reduced_wires: Optional[Wires] = None, gate_barrier: bool = True):
+    def __init__(
+        self,
+        wires: Optional[Wires] = None,
+        reduced_wires: Optional[Wires] = None,
+        *,
+        fswap_routing: Optional[bool] = None,
+    ):
         self.reduced_wires = None if reduced_wires is None else Wires(reduced_wires)
-        self.gate_barrier = bool(gate_barrier)
+        self.fswap_routing = None if fswap_routing is None else bool(fswap_routing)
         super().__init__(wires=wires)
 
     def __str__(self) -> str:
@@ -66,14 +72,14 @@ class ReducedStateMP(StateMeasurement):
         metadata = (
             ("wires", self.raw_wires),
             ("reduced_wires", self.reduced_wires),
-            ("gate_barrier", self.gate_barrier),
+            ("fswap_routing", self.fswap_routing),
         )
         return (None, None), metadata
 
     @property
     def hash(self) -> int:
         reduced_wires = None if self.reduced_wires is None else tuple(self.reduced_wires.tolist())
-        fingerprint = (self.__class__.__name__, tuple(self.wires.tolist()), reduced_wires, self.gate_barrier)
+        fingerprint = (self.__class__.__name__, tuple(self.wires.tolist()), reduced_wires, self.fswap_routing)
         return hash(fingerprint)
 
 
@@ -81,7 +87,7 @@ def reduced_state(
     wires: Optional[WiresLike] = None,
     *,
     reduced_wires: Optional[WiresLike] = None,
-    gate_barrier: bool = True,
+    fswap_routing: Optional[bool] = None,
 ) -> ReducedStateMP:
     r"""
     Reduced state on a subset of the wires, the other wires being traced out, as a state preparation.
@@ -112,7 +118,8 @@ def reduced_state(
     for an observable such as ``qml.X(1) @ qml.X(2)``, whose results would not be those of the reduced
     state of the qubits. Gates on one side of a barrier, probabilities, samples and the observables with
     an even number of :math:`X` and :math:`Y` on the right of every barrier are exact. With
-    ``gate_barrier=False``, the state is returned without barriers and with a warning.
+    ``fswap_routing=True``, the removed wires are first moved to the end of the register with fSWAP
+    gates and leave no barrier: the state is then the reduced state of the circuit with these gates.
 
     The measurement is analytic, differentiable with torch, and only supported by ``nif.qubit``.
 
@@ -121,13 +128,14 @@ def reduced_state(
     :param reduced_wires: Wire labels of the returned state preparation. Defaults to ``range(k)`` for
         ``k`` kept wires.
     :type reduced_wires: Optional[WiresLike]
-    :param gate_barrier: Whether the returned state preparation carries its gate barriers.
-    :type gate_barrier: bool
+    :param fswap_routing: Whether the removed wires are moved with fSWAP gates so that they leave no gate
+        barrier. Defaults to the value given to the device.
+    :type fswap_routing: Optional[bool]
     :return: The measurement process, whose result is a ``GaussianStatePrep``.
     :rtype: ReducedStateMP
     """
     return ReducedStateMP(
         wires=None if wires is None else Wires(wires),
         reduced_wires=None if reduced_wires is None else Wires(reduced_wires),
-        gate_barrier=gate_barrier,
+        fswap_routing=fswap_routing,
     )

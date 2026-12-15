@@ -233,10 +233,9 @@ class TestNonInteractingFermionicDeviceReducedProductState:
         full_majoranas = self.majoranas(N_WIRES)
         kept_majoranas = [full_majoranas[2 * wire + offset] for wire in kept_wires for offset in (0, 1)]
         expected = self.covariance_of(lambda operator: state.conj() @ operator @ state, kept_majoranas)
-        with pytest.raises(ValueError, match="gate_barrier=False"):
+        with pytest.raises(ValueError, match="fswap_routing=True"):
             prepared_device.reduced_covariance_matrix(kept_wires)
-        with pytest.warns(UserWarning, match="without gate barriers"):
-            reduced_covariance = prepared_device.reduced_covariance_matrix(kept_wires, gate_barrier=False)
+        reduced_covariance = prepared_device.reduced_covariance_matrix(kept_wires, fswap_routing=True)
         np.testing.assert_allclose(
             qml.math.toarray(reduced_covariance),
             expected,
@@ -322,9 +321,8 @@ class TestNonInteractingFermionicDeviceReducedProductState:
         assert reduced_state.barriers == barriers
         assert reduced_state.num_params == num_params
 
-    def test_reduced_state_without_gate_barrier_keeps_the_displacement_vector(self, prepared_device):
-        with pytest.warns(UserWarning, match="without gate barriers"):
-            reduced_state = prepared_device.reduced_state([1, 2], gate_barrier=False)
+    def test_reduced_state_with_fswap_routing_keeps_the_displacement_vector(self, prepared_device):
+        reduced_state = prepared_device.reduced_state([1, 2], fswap_routing=True)
         assert reduced_state.barriers == ()
         assert reduced_state.num_params == 2
         np.testing.assert_allclose(
@@ -381,8 +379,7 @@ class TestNonInteractingFermionicDeviceReducedProductState:
             return
         with pytest.raises(DeviceError, match="odd number of X and Y"):
             follow_up(lambda: qml.expval(observable))
-        with pytest.warns(UserWarning, match="without gate barriers"):
-            unprotected_state = prepared_device.reduced_state(kept_wires, gate_barrier=False)
+        unprotected_state = prepared_device.reduced_state(kept_wires, fswap_routing=True)
         unprotected_expval = follow_up(lambda: qml.expval(observable), unprotected_state)
         assert abs(float(unprotected_expval) - exact_expval) > ATOL_APPROX_COMPARISON
 

@@ -8,7 +8,8 @@ the state of the device is a computational-basis state $`|x\rangle`$ evolved by 
 matchgate circuit $`V`$, and it is fully described by its Majorana covariance matrix
 $`\Lambda = R^\top \Lambda_0 R`$, with $`R`$ the single-particle transition matrix of $`V`$.
 Section 7 treats the initial product states with superposed qubits, which also carry a
-displacement vector.
+displacement vector. Section 9 treats the circuits whose register changes: wires that are
+inserted, traced out and reset between gates.
 
 ## 1. The reduced state is Gaussian
 
@@ -118,8 +119,10 @@ has no covariance-matrix description.
 
 The measurements that return a matrix or a number (`mc.covariance_matrix`, the entropy, the
 purity and the density matrix) therefore accept only contiguous kept wires, and raise an error
-otherwise. With `gate_barrier=False`, `mc.covariance_matrix` returns the principal submatrix,
-the reduced state of the fermionic modes, with a warning. The Pfaffian formula of Section 2.1
+otherwise. With `fswap_routing=True`, `mc.covariance_matrix` returns the principal submatrix,
+the reduced state of the fermionic modes, which is the reduced state of the circuit in which
+the removed wires are first moved to the end of the register with fSWAP gates (Section 9.1).
+The Pfaffian formula of Section 2.1
 for non-contiguous wires is not implemented. `mc.reduced_state`, `reduced_state` and
 `partial_trace` accept any kept wires: the state they return remembers the removed wires with
 gate barriers, described in Section 8.
@@ -275,10 +278,10 @@ from matchcake.utils import CovarianceMatrixToolbox
 state = np.zeros(8)
 state[[0b000, 0b110, 0b101, 0b011]] = 0.5
 covariance = CovarianceMatrixToolbox.from_density_matrix(np.outer(state, state))  # Step 2
-reduced = CovarianceMatrixToolbox.reduce(covariance, [0, 1])                      # Step 3
-print(CovarianceMatrixToolbox.mode_polarizations(reduced))   # [0. 1.]
+reduced = CovarianceMatrixToolbox.reduce(covariance, [0, 1])  # Step 3
+print(CovarianceMatrixToolbox.mode_polarizations(reduced))  # [0. 1.]
 print(CovarianceMatrixToolbox.von_neumann_entropy(reduced))  # 0.6931... = ln 2
-print(CovarianceMatrixToolbox.purity(reduced))               # 0.5
+print(CovarianceMatrixToolbox.purity(reduced))  # 0.5
 ```
 
 In a circuit that prepares this state on `nif.qubit`, `mc.covariance_matrix(wires=[0, 1])`
@@ -319,7 +322,7 @@ columns $`4`$ and $`5`$:
 \end{pmatrix} .
 ```
 
-This is what MatchCake returns with `gate_barrier=False`.
+This is what MatchCake returns with `fswap_routing=True`.
 
 **The qubit matrix.** The reduced system has two wires, $`0'`$ and $`1'`$, which are the
 original wires $`0`$ and $`2`$, and its own Majorana operators
@@ -381,7 +384,7 @@ means $`-\langle X_0 X_2 \rangle`$, and the entry $`(0, 3)`$ means $`\langle Y_0
   still inside, whereas $`\langle Y_0 Y_2 \rangle = 0`$ for the qubits.
 
 MatchCake raises an error for `wires=[0, 2]`, because the principal submatrix is not the
-reduced state of the qubits, and returns the fermionic matrix when `gate_barrier=False` is passed.
+reduced state of the qubits, and returns the fermionic matrix when `fswap_routing=True` is passed.
 
 ## 3. Normal modes, entropy and purity
 
@@ -672,13 +675,169 @@ kept for as long as a wire remains on its right, also after wires are added and 
 its left, because the words with an odd number of $`X`$ and $`Y`$ on its right do not vanish in
 the reduced state of the qubits.
 
-With `gate_barrier=False`, the state is returned without barrier and with a warning. It is
-then the reduced state of the fermionic modes of Section 2.2, and nothing checks the gates and
-the observables any more. `mc.covariance_matrix` and `reduced_covariance_matrix` return a
-matrix, which cannot carry a barrier: they refuse the kept wires with a removed wire or a
-barrier between them, unless `gate_barrier=False` is passed.
+With `fswap_routing=True`, the removed wires leave no barrier. The state is then the reduced
+state of the fermionic modes of Section 2.2, which is the exact reduced state of another
+circuit, described in Section 9.1. `mc.covariance_matrix` and `reduced_covariance_matrix`
+return a matrix, which cannot carry a barrier: they refuse the kept wires with a removed wire
+or a barrier between them, unless `fswap_routing=True` is passed.
 
-## 9. Limitations
+## 9. Changing the register in a circuit
+
+A circuit does not need all of its wires from its first gate to its last one. A wire that is no
+longer used can be removed, which makes the matrices of the device smaller, a wire can be
+added when it is first needed, and a wire can be reset and used again. These three operations
+are not gates. The device computes the covariance matrix $`\Lambda`$ and the displacement
+vector $`d`$ of its current state, edits them, and continues from the result as from a new
+initial state.
+
+### 9.1 fSWAP routing
+
+The barrier of Section 8 comes from a removed wire that has kept wires on both of its sides.
+A wire at the end of the register has none on its right: no Jordan-Wigner string runs through
+it, and removing it is exact (Section 2.1). A wire can be brought there with fSWAP gates. The
+gate $`\mathrm{fSWAP} = \mathrm{SWAP} \cdot \mathrm{CZ}`$ on the wires $`k`$ and $`k + 1`$ is a
+matchgate that exchanges their Majorana operators,
+
+```math
+c_{2k} \leftrightarrow c_{2k+2}, \qquad c_{2k+1} \leftrightarrow c_{2k+3} ,
+```
+
+so a chain of fSWAP gates that moves the wire $`b`$ to the end of the register only permutes
+the rows and the columns of $`\Lambda`$, by pairs. Removing the last wire then deletes the
+rows and the columns of the Majorana operators of $`b`$. The result is the principal submatrix
+of $`\Lambda`$ on the other wires, in their order:
+
+```math
+\Lambda \;\xrightarrow{\ \text{fSWAP chain, then trace out the last wire}\ }\; \Pi_A\, \Lambda\, \Pi_A^\top .
+```
+
+The same holds for the displacement vector, which becomes $`\Pi_A d`$. The reduced state of the
+fermionic modes of Section 2.2 is therefore the exact reduced state of the qubits of another
+circuit: the one in which every removed wire is first moved to the end of the register with
+fSWAP gates. No fSWAP gate has to be applied by the device, since their effect is known.
+
+This circuit is not the original one. The fSWAP chain is a permutation of the qubits together
+with a $`\mathrm{CZ}`$ gate between the wire $`b`$ and every wire on its right. After the wire
+$`b`$ is traced out, these gates leave a $`Z`$ on every wire on its right when the removed qubit
+is in $`|1\rangle`$. With $`\rho_0`$ and $`\rho_1`$ the unnormalized states of the other wires
+for the two values of the removed qubit, and $`Z_{>b}`$ the product of the $`Z`$ of the wires
+on the right of $`b`$,
+
+```math
+\rho_A^\text{qubits} = \rho_0 + \rho_1 , \qquad
+\rho_A^\text{fSWAP} = \rho_0 + Z_{>b}\, \rho_1\, Z_{>b} .
+```
+
+The two states give the same expectation value to every Pauli word with an even number of
+$`X`$ and $`Y`$ on the right of $`b`$, which is the rule of the barrier (Section 8.1), and they
+differ on the other words. The barrier refuses these words. The fSWAP routing answers them,
+for the circuit with the fSWAP gates.
+
+When the current state already has a barrier on the right of the removed wire, the wire is
+moved just before that barrier and removed there, since an fSWAP gate across the barrier is
+not allowed (Section 8.2). The barrier then stands for this wire as well, and it is kept.
+
+### 9.2 Inserting wires
+
+A new wire in $`|0\rangle`$ can be inserted at any position $`p`$ of the register. The Majorana
+operators of the wires on its right get a factor $`Z_p`$ in their Jordan-Wigner string, and
+$`Z_p = 1`$ on a wire in $`|0\rangle`$. Their expectation values, alone and in products, are
+unchanged. The new wire is not correlated with the others, and its own two Majorana operators
+have $`i \langle c_{2p}\, c_{2p+1} \rangle = -\langle Z_p \rangle = -1`$. The covariance matrix
+of the larger register is therefore
+
+```math
+\Lambda' = P \left( \Lambda \oplus \begin{pmatrix} 0 & -1 \\ 1 & 0 \end{pmatrix} \right) P^\top ,
+```
+
+with $`P`$ the permutation that puts the new block at the position $`p`$, and the displacement
+vector gets two zeros. The state is still Gaussian, the insertion is exact for the qubits, and
+it needs no barrier and no fSWAP routing. It is the same as adding the wire at the end and
+moving it to the position $`p`$ with fSWAP gates, because the $`\mathrm{CZ}`$ of an fSWAP gate
+does nothing on a wire in $`|0\rangle`$.
+
+This is specific to $`|0\rangle`$. A new wire in $`|1\rangle`$ has $`Z_p = -1`$ and changes the
+sign of the Majorana operators on its right, and a new wire in a superposition does not have a
+definite $`Z_p`$. A wire is inserted in $`|0\rangle`$ and prepared in another state with gates.
+
+### 9.3 The fermionic reset
+
+Resetting the wire $`p`$ means discarding it and putting a fresh wire in $`|0\rangle`$ in its
+place: a removal (Section 9.1 or Section 8) followed by an insertion at the same position
+(Section 9.2). On the covariance matrix, the rows and the columns $`2p`$ and $`2p + 1`$ are set
+to zero and the block of the vacuum is written on their diagonal,
+
+```math
+\Lambda'_{\mu\nu} = \begin{cases}
+\Lambda_{\mu\nu} & \mu, \nu \notin \{2p, 2p+1\}
+\\ -1 & (\mu, \nu) = (2p, 2p+1)
+\\ 1 & (\mu, \nu) = (2p+1, 2p)
+\\ 0 & \text{otherwise,}
+\end{cases}
+```
+
+and the two entries of the displacement vector are set to zero. The other wires are left
+exactly as the removal of the wire $`p`$ leaves them: a wire that is reset and never used
+again gives the same results as a wire that is traced out, and it only costs the memory of
+the wire.
+
+Three operations on a qubit are close to this one, and they differ when the wire $`p`$ is
+entangled with wires on both of its sides.
+
+| Operation | State of the other wires | Gaussian |
+| --- | --- | --- |
+| Reset of the qubit: measure it, flip it when the outcome is 1 | $`\rho_0 + \rho_1`$ | No, a sum of two Gaussian states |
+| Projection onto $`\lvert 0 \rangle`$: measure it, keep the outcome 0 | $`\rho_0`$, with probability $`(1 + \langle Z_p \rangle) / 2`$ | Yes |
+| Fermionic reset with fSWAP routing | $`\rho_0 + Z_{>p}\, \rho_1\, Z_{>p}`$ | Yes |
+| Fermionic reset without fSWAP routing | $`\rho_0 + \rho_1`$ on the words that the barrier allows | Yes, behind a barrier |
+
+The fermionic reset is the reset of the qubit when the wire $`p`$ is the last wire of the
+register, when it is the first wire of a state without displacement vector, and for every
+Pauli word with an even number of $`X`$ and $`Y`$ on its right. Without fSWAP routing, the
+other words are refused by a barrier before the wire $`p + 1`$. With fSWAP routing, the state
+is the one of the circuit in which the wire is moved to the end of the register with fSWAP
+gates and discarded, and a fresh wire is moved back to the position $`p`$.
+
+### 9.4 In MatchCake
+
+| Device method | Operation in a `QNode` | Effect |
+| --- | --- | --- |
+| `insert_wires_after(wire, n_wires)`, `insert_wires_before(wire, n_wires)` | `mc.operations.InsertWires(n_wires, after=wire)`, `InsertWires(n_wires, before=wire)` | Wires in $`\lvert 0 \rangle`$ next to a wire |
+| `trace_out(wires)` | `mc.operations.TraceOut(wires)` | The wires are removed and the matrices shrink |
+| `freset(wires)` | `mc.operations.FermionicReset(wires)` | The wires are discarded and replaced by wires in $`\lvert 0 \rangle`$ |
+
+`trace_out` and `freset` take the keyword `fswap_routing`. Its default is the value given to
+the device, `qml.device("nif.qubit", wires=n, fswap_routing=True)`, which is `False` unless
+stated. `reduced_state`, `partial_trace`, `reduced_covariance_matrix`, `mc.reduced_state` and
+`mc.covariance_matrix` follow the same keyword and the same default.
+
+The wire labels of the device are consecutive integers, and they stay so. Inserting wires
+after the wire `w` gives them the labels `w + 1, ..., w + n_wires` and moves the labels above
+`w` up. Tracing out a wire moves the labels above it down. A label in a circuit designates the
+wire that has it at the point where the label appears:
+
+```python
+dev = qml.device("nif.qubit", wires=3, fswap_routing=True)
+
+
+@qml.qnode(dev)
+def circuit(x):
+    mc.operations.CompRxRx(x, wires=[1, 2])
+    mc.operations.InsertWires(after=1)  # register 0, 1, 2, 3: the former wire 2 is now 3
+    mc.operations.CompRxRx(x, wires=[2, 3])  # the new wire and the former wire 2
+    mc.operations.FermionicReset(wires=1)
+    mc.operations.TraceOut(wires=0)  # register 0, 1, 2
+    return qml.expval(qml.Z(0) @ qml.Z(2))  # labels of the final register
+```
+
+The wires given to the device are the register that every execution of a `QNode` starts from,
+and the one that `reset()` brings back. After an execution, the device holds the last register
+of the circuit, so its state can still be read.
+
+Each of these operations costs the contraction of the gates applied since the previous one,
+since the device needs its current covariance matrix. Gradients flow through them with torch.
+
+## 10. Limitations
 
 - **Initial states with a displacement vector.** See Section 7. The entropy, the purity and the
   density matrix are not implemented for them, and their reduced state on wires that do not
@@ -690,6 +849,14 @@ barrier between them, unless `gate_barrier=False` is passed.
   wires of the device, the other wires starting in $`|0\rangle`$, but it must list its wires
   in the order of the device: permuting fermionic modes is not a relabeling of qubits.
 - **Analytic only.** The reduced-state measurements are not estimated from shots.
+- **Scope of the fSWAP routing.** `fswap_routing` covers the removal and the reset of wires and
+  the reduced states. A state preparation on part of the wires keeps its barriers, and
+  `qml.vn_entropy`, `qml.purity` and `qml.density_matrix` keep refusing the wires that are not
+  a contiguous block: they are quantities of the qubits, which the routing changes.
+- **Wire labels of a changing register.** Wires are inserted, traced out and reset only on a
+  device whose labels are consecutive integers, and at least two wires must remain.
+- **Reset of a qubit.** The reset of a qubit that is entangled with wires on both of its sides
+  is a sum of two Gaussian states and is not implemented, see Section 9.3.
 
 ## References
 

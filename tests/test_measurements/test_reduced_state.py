@@ -83,25 +83,25 @@ class TestReducedState:
         assert isinstance(measurement, ReducedStateMP)
         assert measurement.wires == Wires([1, 2])
         assert measurement.reduced_wires is None
-        assert measurement.gate_barrier is True
+        assert measurement.fswap_routing is None
         assert str(measurement) == "reduced_state"
         assert reduced_state().wires == Wires([])
-        measurement = reduced_state(wires=[1, 2], reduced_wires=["a", "b"], gate_barrier=False)
+        measurement = reduced_state(wires=[1, 2], reduced_wires=["a", "b"], fswap_routing=True)
         assert measurement.reduced_wires == Wires(["a", "b"])
-        assert measurement.gate_barrier is False
+        assert measurement.fswap_routing is True
 
     def test_hash_depends_on_the_arguments(self):
         assert reduced_state(wires=[0, 1]).hash == reduced_state(wires=[0, 1]).hash
         assert reduced_state(wires=[0, 1]).hash != reduced_state(wires=[1, 2]).hash
-        assert reduced_state(wires=[0, 2]).hash != reduced_state(wires=[0, 2], gate_barrier=False).hash
+        assert reduced_state(wires=[0, 2]).hash != reduced_state(wires=[0, 2], fswap_routing=True).hash
         assert reduced_state(wires=[0, 2]).hash != reduced_state(wires=[0, 2], reduced_wires=[3, 4]).hash
 
     def test_flatten_round_trip(self):
-        measurement = reduced_state(wires=[0, 2], reduced_wires=["a", "b"], gate_barrier=False)
+        measurement = reduced_state(wires=[0, 2], reduced_wires=["a", "b"], fswap_routing=True)
         rebuilt = ReducedStateMP._unflatten(*measurement._flatten())
         assert rebuilt.wires == measurement.wires
         assert rebuilt.reduced_wires == Wires(["a", "b"])
-        assert rebuilt.gate_barrier is False
+        assert rebuilt.fswap_routing is True
 
     def test_is_queued_in_a_tape(self):
         with qml.tape.QuantumTape() as tape:
@@ -131,8 +131,7 @@ class TestReducedState:
         result = self.run(lambda: reduced_state(wires=[0, 2], reduced_wires=["a", "b"]))
         assert result.wires == Wires(["a", "b"])
         assert result.barriers == (1,)
-        with pytest.warns(UserWarning, match="without gate barriers"):
-            result = self.run(lambda: reduced_state(wires=[0, 2], gate_barrier=False))
+        result = self.run(lambda: reduced_state(wires=[0, 2], fswap_routing=True))
         assert result.barriers == ()
 
     def test_with_other_measurements(self):

@@ -36,7 +36,10 @@ from ..measurements.covariance_matrix import CovarianceMatrixMP
 from ..measurements.reduced_state import ReducedStateMP
 from ..observables.batch_hamiltonian import BatchHamiltonian
 from ..observables.batch_projector import BatchProjector
+from ..operations.fermionic_reset import FermionicReset
+from ..operations.insert_wires import InsertWires
 from ..operations.matchgate_operation import MatchgateOperation
+from ..operations.register_operation import RegisterOperation
 from ..operations.single_particle_transition_matrices.single_particle_transition_matrix import (
     SingleParticleTransitionMatrixOperation,
 )
@@ -46,6 +49,7 @@ from ..operations.state_preparation import (
     ProductState,
     StatePrepFromGates,
 )
+from ..operations.trace_out import TraceOut
 from ..typing import TensorLike
 from ..utils import (
     torch_utils,
@@ -145,6 +149,12 @@ class NonInteractingFermionicDevice(qml.devices.Device):
         probabilities. Defaults to ``None``, meaning progress is shown only when an external progress bar is
         supplied through the ``p_bar`` keyword argument.
     :type show_progress: Optional[bool]
+    :param fswap_routing: Whether the device may move wires with fSWAP gates when wires are traced out or
+        reset, so that they leave no gate barrier. The results are then the ones of the circuit with
+        these fSWAP gates, see :meth:`reduced_state`, :meth:`trace_out` and :meth:`freset`. It is the
+        default of the keyword ``fswap_routing`` of these methods and of the matching operations and
+        measurements. Defaults to ``False``.
+    :type fswap_routing: bool
 
     :kwargs: Additional keyword arguments
 
@@ -192,6 +202,7 @@ class NonInteractingFermionicDevice(qml.devices.Device):
     # what a device built without wires replaces when it adds wires
     _WIRE_DEPENDENT_ATTRIBUTES = (
         "_wires",
+        "_initial_wires",
         "majorana_getter",
         "_state_prep_op",
         "_global_sptm",
@@ -212,6 +223,9 @@ class NonInteractingFermionicDevice(qml.devices.Device):
         "BasisState",
         ProductState.__name__,
         GaussianStatePrep.__name__,
+        InsertWires.__name__,
+        TraceOut.__name__,
+        FermionicReset.__name__,
     }
 
     DEFAULT_CONTRACTION_METHOD = "bulk"
@@ -341,6 +355,7 @@ class NonInteractingFermionicDevice(qml.devices.Device):
         c_dtype: Optional[Union[torch.dtype, type]] = None,
         pfaffian_chunk_size: Optional[int] = None,
         show_progress: Optional[bool] = None,
+        fswap_routing: bool = False,
         **kwargs,
     ):
         wire_map: Optional[Dict[Any, int]] = None
@@ -366,7 +381,10 @@ class NonInteractingFermionicDevice(qml.devices.Device):
         super().__init__(wires=wires)
         # A device built without wires takes them from the operations it is given, and keeps doing so.
         self._has_inferred_wires = wires is None
+        # The register that the device comes back to when it is reset.
+        self._initial_wires: Optional[Wires] = self._wires
         self._wire_map = wire_map
+        self.fswap_routing = bool(fswap_routing)
         self._shots = Shots(shots)
         self._debugger = kwargs.get("debugger", None)
         self._init_kwargs = kwargs
@@ -448,6 +466,8 @@ class NonInteractingFermionicDevice(qml.devices.Device):
         self.__dict__.setdefault("_continuous_wires_cache", None)
         self.__dict__.setdefault("_batch_size", None)
         self.__dict__.setdefault("_wire_map", None)
+        self.__dict__.setdefault("fswap_routing", False)
+        self.__dict__.setdefault("_initial_wires", self.__dict__.get("_wires"))
         self.__dict__.setdefault("_has_inferred_wires", self.__dict__.get("_wires") is None)
 
     def __copy__(self) -> "NonInteractingFermionicDevice":
@@ -499,7 +519,8 @@ class NonInteractingFermionicDevice(qml.devices.Device):
         if not self._has_inferred_wires:
             return self._apply_operations(op_iterator, **kwargs)
         ops = list(op_iterator)
-        previous_state = self._extend_inferred_wires(Wires.all_wires([op.wires for op in ops if len(op.wires) > 0]))
+        # The labels are followed back through the operations that insert and remove wires.
+        previous_state = self._extend_inferred_wires(RegisterOperation.initial_wires(ops))
         try:
             return self._apply_operations(ops, **kwargs)
         except Exception:
@@ -1106,6 +1127,48 @@ class NonInteractingFermionicDevice(qml.devices.Device):
             self._samples_in_pennylane_layout(), wire_order=self.wires, shot_range=shot_range, bin_size=bin_size
         )
 
+    def freset(self, wires: Union[Wires, List[int], int], *, fswap_routing: Optional[bool] = None) -> None:
+        r"""
+        Reset wires to :math:`|0\rangle`, whatever their state: discard them and put fresh wires in their places.
+
+        The register and its labels do not change. In the covariance matrix of the current state, the
+        rows and the columns of the Majorana operators of a reset wire are set to zero and the block of
+        the vacuum is written on its diagonal, and its entries of the displacement vector are set to
+        zero. The other wires are left as :meth:`trace_out` leaves them, with the same choice of
+        ``fswap_routing``, and a wire that is never used after its reset gives the same results as a
+        wire that is traced out.
+
+        This is not the reset of a qubit when a reset wire is entangled with wires on both of its
+        sides. Without fSWAP routing, the wires on its right are then behind a gate barrier, see
+        :meth:`reduced_state`. With fSWAP routing, the wire is moved to the end of the register with
+        fSWAP gates and discarded, and a fresh wire in :math:`|0\rangle` is moved back to its place: the
+        state has no new barrier and it is the exact state of the circuit with these fSWAP gates.
+
+        The current state, with the operations applied so far, becomes the initial state of the device,
+        see :attr:`state_prep_op`. Inside a QNode, use :class:`~matchcake.operations.FermionicReset`.
+
+        :param wires: Wires to reset.
+        :type wires: Union[Wires, List[int], int]
+        :param fswap_routing: Whether the discarded wires are moved with fSWAP gates so that they leave
+            no gate barrier. Defaults to the value given to the device.
+        :type fswap_routing: Optional[bool]
+        :return: None
+        :raises ValueError: If a wire is not a wire of the device.
+        :raises DeviceError: If the register of the device cannot be changed, see :meth:`trace_out`.
+        """
+        self._check_register_operation_supported()
+        routing = self._resolve_fswap_routing(fswap_routing)
+        reset_positions = self._register_positions(wires)
+        kept_wires = [wire for position, wire in enumerate(self.wires) if position not in reset_positions]
+        if not kept_wires:
+            zero_state = ProductState.from_basis_state(np.zeros(self.num_wires, dtype=int), wires=self.wires)
+            self._restart_from_state(zero_state, self.wires)
+            return
+        kept_state = self.reduced_state(kept_wires, reduced_wires=kept_wires, fswap_routing=routing)
+        self._restart_from_state(
+            self._gaussian_state_with_zero_wires(kept_state, reset_positions, self.wires), self.wires
+        )
+
     def generate_samples(self, bases: Optional[Mapping[Any, Union[str, Sequence[float]]]] = None) -> np.ndarray:
         r"""Generate samples for all wires, in the computational basis or in a product basis.
 
@@ -1259,6 +1322,49 @@ class NonInteractingFermionicDevice(qml.devices.Device):
         self.p_bar = tqdm.tqdm(*args, **kwargs)
         return self.p_bar
 
+    def insert_wires_after(self, wire: Any, n_wires: int = 1) -> None:
+        r"""
+        Insert wires in :math:`|0\rangle` right after a wire of the device.
+
+        The new wires take the labels ``wire + 1, ..., wire + n_wires``, and every label above ``wire``
+        moves up by ``n_wires``: the register stays made of consecutive integers.
+
+        A wire in :math:`|0\rangle` has :math:`Z = 1`, so the Jordan-Wigner strings that run through it
+        are unchanged. The insertion is therefore exact at any position, and it leaves no gate barrier.
+        The covariance matrix of the current state gets the block of the vacuum for each new wire,
+        without entries towards the other wires. A gate barrier of the current state at the place of
+        the insertion ends up on the right of the new wires.
+
+        The current state, with the operations applied so far, becomes the initial state of the device,
+        see :attr:`state_prep_op`. Inside a QNode, use :class:`~matchcake.operations.InsertWires`.
+
+        :param wire: Label of the wire after which the wires are inserted.
+        :type wire: Any
+        :param n_wires: Number of wires to insert.
+        :type n_wires: int
+        :return: None
+        :raises ValueError: If ``wire`` is not a wire of the device or ``n_wires`` is not positive.
+        :raises DeviceError: If the register of the device cannot be changed, see :meth:`trace_out`.
+        """
+        self._insert_wires(wire, n_wires, InsertWires.SIDES[0])
+
+    def insert_wires_before(self, wire: Any, n_wires: int = 1) -> None:
+        r"""
+        Insert wires in :math:`|0\rangle` right before a wire of the device.
+
+        The new wires take the labels ``wire, ..., wire + n_wires - 1``, and every label from ``wire``
+        on moves up by ``n_wires``. See :meth:`insert_wires_after`.
+
+        :param wire: Label of the wire before which the wires are inserted.
+        :type wire: Any
+        :param n_wires: Number of wires to insert.
+        :type n_wires: int
+        :return: None
+        :raises ValueError: If ``wire`` is not a wire of the device or ``n_wires`` is not positive.
+        :raises DeviceError: If the register of the device cannot be changed, see :meth:`trace_out`.
+        """
+        self._insert_wires(wire, n_wires, InsertWires.SIDES[1])
+
     def p_bar_set_n(self, n: int) -> None:
         """Set the current count on the progress bar.
 
@@ -1357,7 +1463,7 @@ class NonInteractingFermionicDevice(qml.devices.Device):
         wires: Union[Wires, List[int]],
         *,
         reduced_wires: Optional[Union[Wires, List[int]]] = None,
-        gate_barrier: bool = True,
+        fswap_routing: Optional[bool] = None,
     ) -> GaussianStatePrep:
         r"""
         Trace out the given wires of the current state and return the state of the remaining ones.
@@ -1370,9 +1476,10 @@ class NonInteractingFermionicDevice(qml.devices.Device):
         :param reduced_wires: Wire labels of the returned state preparation. Defaults to ``range(k)`` for
             ``k`` remaining wires.
         :type reduced_wires: Optional[Union[Wires, List[int]]]
-        :param gate_barrier: Whether the returned state preparation carries the gate barriers left by the
-            removed wires, see :meth:`reduced_state`.
-        :type gate_barrier: bool
+        :param fswap_routing: Whether the removed wires are moved to the end of the register with fSWAP
+            gates, so that they leave no gate barrier, see :meth:`reduced_state`. Defaults to the value
+            given to the device.
+        :type fswap_routing: Optional[bool]
         :return: The state of the remaining wires as a state preparation.
         :rtype: GaussianStatePrep
         :raises ValueError: If a wire is not a wire of the device.
@@ -1382,9 +1489,15 @@ class NonInteractingFermionicDevice(qml.devices.Device):
         if unknown_wires:
             raise ValueError(f"Wires {unknown_wires} are not wires of the device ({self.wires.tolist()}).")
         kept_wires = [wire for wire in self.wires if wire not in traced_wires]
-        return self.reduced_state(kept_wires, reduced_wires=reduced_wires, gate_barrier=gate_barrier)
+        routing = self._resolve_fswap_routing(fswap_routing)
+        return self.reduced_state(kept_wires, reduced_wires=reduced_wires, fswap_routing=routing)
 
-    def reduced_covariance_matrix(self, wires: Union[Wires, List[int]], *, gate_barrier: bool = True) -> TensorLike:
+    def reduced_covariance_matrix(
+        self,
+        wires: Union[Wires, List[int]],
+        *,
+        fswap_routing: Optional[bool] = None,
+    ) -> TensorLike:
         r"""
         Majorana covariance matrix of the current state on the given wires, the others being traced out.
 
@@ -1399,7 +1512,10 @@ class NonInteractingFermionicDevice(qml.devices.Device):
         :math:`X` or :math:`Y` factors: the result is the reduced state of the fermionic modes, which is
         not the reduced state of the qubits. A matrix cannot carry the gate barriers that make this safe,
         so that case is refused here. :meth:`reduced_state` returns the reduced state with its barriers,
-        and ``gate_barrier=False`` returns the matrix of the fermionic reduced state with a warning.
+        and ``fswap_routing=True`` returns the matrix of the state in which the removed wires were first
+        moved to the end of the register with fSWAP gates, which is the fermionic reduced state. A warning
+        is then raised only when a gate barrier of the current state lies between the kept wires, since
+        the matrix does not carry it.
 
         This also holds for an initial state with a nonzero displacement vector, such as a product state
         with superposed qubits: the products of two Majorana operators of a contiguous block are supported
@@ -1408,18 +1524,21 @@ class NonInteractingFermionicDevice(qml.devices.Device):
 
         :param wires: Wires to keep.
         :type wires: Union[Wires, List[int]]
-        :param gate_barrier: Whether to refuse the kept wires that are not listed in the device wire order
-            or that have a removed wire or a gate barrier of the initial state between them.
-        :type gate_barrier: bool
+        :param fswap_routing: Whether the removed wires are moved to the end of the register with fSWAP
+            gates. Without it, the kept wires that are not listed in the device wire order or that have a
+            removed wire or a gate barrier of the initial state between them are refused. Defaults to the
+            value given to the device.
+        :type fswap_routing: Optional[bool]
         :return: The reduced covariance matrix, shape (..., 2k, 2k) for k kept wires.
         :rtype: TensorLike
         :raises ValueError: If a wire is not a wire of the device, if no wire is kept, or if the kept wires
             are not listed in the device wire order or have a removed wire or a gate barrier between them
-            while ``gate_barrier`` is ``True``.
+            while ``fswap_routing`` is ``False``.
         """
+        routing = self._resolve_fswap_routing(fswap_routing)
         wire_indices = self._reduced_wire_indices(wires, any_order=True)
         if self._has_barrier_inside(wire_indices):
-            if gate_barrier:
+            if not routing:
                 raise ValueError(
                     f"The kept wires (device positions {wire_indices}) are not a block of neighbouring wires "
                     f"listed in the device wire order without gate barrier on {self.name}: a removed wire or "
@@ -1428,10 +1547,11 @@ class NonInteractingFermionicDevice(qml.devices.Device):
                     f"reduced state of the fermionic modes, which differs from the reduced state of the qubits "
                     f"and from what a qubit simulator returns. A matrix cannot carry the gate barriers that "
                     f"make this safe: use reduced_state, partial_trace or matchcake.reduced_state to get the "
-                    f"reduced state with its barriers, or pass gate_barrier=False to get the covariance "
+                    f"reduced state with its barriers, or pass fswap_routing=True to get the covariance "
                     f"matrix of the fermionic reduced state."
                 )
-            warnings.warn(CovarianceMatrixToolbox.FERMIONIC_REDUCTION_WARNING, UserWarning, stacklevel=2)
+            if any(min(wire_indices) < barrier <= max(wire_indices) for barrier in self.barriers):
+                warnings.warn(CovarianceMatrixToolbox.FERMIONIC_REDUCTION_WARNING, UserWarning, stacklevel=2)
         return CovarianceMatrixToolbox.reduce(self.covariance_matrix, wire_indices)
 
     def reduced_state(
@@ -1439,7 +1559,7 @@ class NonInteractingFermionicDevice(qml.devices.Device):
         wires: Union[Wires, List[int]],
         *,
         reduced_wires: Optional[Union[Wires, List[int]]] = None,
-        gate_barrier: bool = True,
+        fswap_routing: Optional[bool] = None,
     ) -> GaussianStatePrep:
         r"""
         Keep the given wires of the current state, trace out the others, and return a state preparation.
@@ -1471,31 +1591,39 @@ class NonInteractingFermionicDevice(qml.devices.Device):
         observables with an odd number of :math:`X` and :math:`Y` are refused, and the covariance matrix
         is returned alone.
 
-        With ``gate_barrier=False``, the returned state has no barrier, and a warning is raised when it
-        would have had one. It is then the reduced state of the fermionic modes: a Pauli word on it stands
-        for the same word with a :math:`Z` on every removed wire that its Jordan-Wigner strings cross, and
-        nothing checks the gates and the observables any more.
+        With ``fswap_routing=True``, every removed wire is first moved with fSWAP gates to the end of the
+        register, or just before the next gate barrier of the current state, and removed there. The
+        removed wires then leave no barrier, and the displacement vector of the kept wires is kept. The
+        returned state is the exact reduced state of the circuit with these fSWAP gates, which is the
+        reduced state of the fermionic modes: compared with the reduced state of the qubits, a Pauli word
+        on it stands for the same word with a :math:`Z` on every removed wire that its Jordan-Wigner
+        strings cross. The gate barriers that the current state already has are kept. The wires can then
+        be listed in any order when the current state has no barrier.
 
         :param wires: Wires to keep, in the device wire order.
         :type wires: Union[Wires, List[int]]
         :param reduced_wires: Wire labels of the returned state preparation. Defaults to ``range(k)`` for
             ``k`` kept wires.
         :type reduced_wires: Optional[Union[Wires, List[int]]]
-        :param gate_barrier: Whether the returned state preparation carries its gate barriers. With
-            ``False``, the wires can be listed in any order.
-        :type gate_barrier: bool
+        :param fswap_routing: Whether the removed wires are moved with fSWAP gates so that they leave no
+            gate barrier. Defaults to the value given to the device.
+        :type fswap_routing: Optional[bool]
         :return: The reduced state as a state preparation.
         :rtype: GaussianStatePrep
-        :raises ValueError: If a wire is not a wire of the device, if no wire is kept, or if the kept wires
-            are not listed in the device wire order while ``gate_barrier`` is ``True``.
+        :raises ValueError: If a wire is not a wire of the device, if no wire is kept, if the kept wires
+            are not listed in the device wire order while ``fswap_routing`` is ``False``, or if they are not
+            while the current state has a gate barrier.
         """
-        wire_indices = self._reduced_wire_indices(wires, any_order=not gate_barrier)
+        routing = self._resolve_fswap_routing(fswap_routing)
+        wire_indices = self._reduced_wire_indices(wires, any_order=routing)
+        if wire_indices != sorted(wire_indices) and self.barriers:
+            raise ValueError(
+                f"The kept wires {Wires(wires).tolist()} must be listed in the device wire order "
+                f"({self.wires.tolist()}) on {self.name}: the current state has gate barriers before the "
+                f"device positions {list(self.barriers)}, which are only defined in the device wire order."
+            )
         reduced_covariance = CovarianceMatrixToolbox.reduce(self.covariance_matrix, wire_indices)
-        barriers: Tuple[int, ...] = ()
-        if gate_barrier:
-            barriers = self._reduced_barriers(wire_indices)
-        elif wire_indices != sorted(wire_indices) or self._reduced_barriers(wire_indices):
-            warnings.warn(CovarianceMatrixToolbox.FERMIONIC_REDUCTION_WARNING, UserWarning, stacklevel=2)
+        barriers = self._reduced_barriers(wire_indices, fswap_routing=routing)
         reduced_displacement = None
         # With a barrier before the first kept wire, the odd observables are refused and the
         # displacement vector of the kept wires, which holds the strings of the removed wires, is dropped.
@@ -1520,11 +1648,18 @@ class NonInteractingFermionicDevice(qml.devices.Device):
     def reset(self) -> None:
         """Reset the device state to its initial configuration.
 
+        The register comes back to the wires the device was built with, or to the last wires it took
+        from its operations, when wires were inserted or traced out since.
+
         :return: None
         """
         self._forget_applied_operations()
         self.apply_metadata = defaultdict()
         self.contraction_strategy.reset()
+        if self._initial_wires is not None and self._wires != self._initial_wires:
+            # wires were inserted or traced out since the device was built
+            self._wires = self._initial_wires
+            self._setup_wire_dependent_state()
         if self._wires is not None:
             self._state_prep_op = ProductState.from_basis_state(np.zeros(self.num_wires, dtype=int), wires=self.wires)
 
@@ -1651,6 +1786,49 @@ class NonInteractingFermionicDevice(qml.devices.Device):
             return False
         return circuit is None or not circuit.shots
 
+    def trace_out(self, wires: Union[Wires, List[int], int], *, fswap_routing: Optional[bool] = None) -> None:
+        r"""
+        Trace out wires of the current state and remove them from the register of the device.
+
+        This is :meth:`partial_trace` applied to the device itself: the device continues from the
+        reduced state of the other wires, and its matrices shrink. The labels above a removed wire move
+        down, so that the register stays made of consecutive integers.
+
+        Without fSWAP routing, the reduced state has the gate barriers left by the removed wires, and
+        the device refuses the gates and the observables that they forbid, see :meth:`reduced_state`.
+        With fSWAP routing, the removed wires are first moved to the end of the register with fSWAP
+        gates and leave no barrier: the results are the ones of the circuit with these fSWAP gates.
+
+        The current state, with the operations applied so far, becomes the initial state of the device,
+        see :attr:`state_prep_op`. :meth:`reset` brings back the register the device was built with.
+        Inside a QNode, use :class:`~matchcake.operations.TraceOut`.
+
+        :param wires: Wires to remove.
+        :type wires: Union[Wires, List[int], int]
+        :param fswap_routing: Whether the removed wires are moved with fSWAP gates so that they leave no
+            gate barrier. Defaults to the value given to the device.
+        :type fswap_routing: Optional[bool]
+        :return: None
+        :raises ValueError: If a wire is not a wire of the device, or if fewer than two wires would be
+            left.
+        :raises DeviceError: If the device has no wires yet, if its wire labels are not consecutive
+            integers in increasing order, or if its initial state is not a product state or a Gaussian
+            state.
+        """
+        self._check_register_operation_supported()
+        routing = self._resolve_fswap_routing(fswap_routing)
+        removed_positions = self._register_positions(wires)
+        kept_wires = [wire for position, wire in enumerate(self.wires) if position not in removed_positions]
+        if len(kept_wires) < 2:
+            raise ValueError(
+                f"Tracing out the wires {Wires(wires).tolist()} would leave {len(kept_wires)} wire on {self.name} "
+                f"({self.wires.tolist()}), and at least two wires are required for this device."
+            )
+        first_label = int(self.wires[0])
+        new_wires = Wires(range(first_label, first_label + len(kept_wires)))
+        reduced_state = self.reduced_state(kept_wires, reduced_wires=new_wires, fswap_routing=routing)
+        self._restart_from_state(reduced_state, new_wires)
+
     def update_p_bar(self, *args, **kwargs) -> None:
         """Update the progress bar by one step.
 
@@ -1685,6 +1863,13 @@ class NonInteractingFermionicDevice(qml.devices.Device):
             self.p_bar_set_total(max(i + 1, total))
             if isinstance(op, qml.Identity):
                 continue  # pragma: no cover
+            if isinstance(op, RegisterOperation):
+                # The gates given so far are applied before the register changes.
+                pending_op = self.contraction_strategy.get_reminding()
+                if pending_op is not None:
+                    apply_op(pending_op)
+                self._apply_register_operation(op)
+                continue
             is_prep = self.apply_state_prep(op, index=i)
             if is_prep:
                 continue
@@ -1726,6 +1911,184 @@ class NonInteractingFermionicDevice(qml.devices.Device):
         )
         self.close_p_bar()
         return self
+
+    def _apply_register_operation(self, operation: RegisterOperation) -> None:
+        """Apply an operation that changes the register: insert wires, trace out wires or reset wires.
+
+        :param operation: The operation to apply.
+        :type operation: RegisterOperation
+        :return: None
+        :raises DeviceError: If the operation is not one that the device knows.
+        """
+        if isinstance(operation, InsertWires):
+            self._insert_wires(operation.anchor, operation.n_wires, operation.side)
+        elif isinstance(operation, TraceOut):
+            self.trace_out(operation.wires, fswap_routing=operation.fswap_routing)
+        elif isinstance(operation, FermionicReset):
+            self.freset(operation.wires, fswap_routing=operation.fswap_routing)
+        else:
+            raise DeviceError(f"The register operation {operation.name} is not supported on {self.name}.")
+
+    def _check_register_operation_supported(self) -> None:
+        """Check that wires can be inserted in, removed from or reset on the current register.
+
+        On this device, the label of a wire is also its position: the labels must be consecutive
+        integers in increasing order, which the register operations keep.
+
+        :return: None
+        :raises DeviceError: If the device has no wires yet, if its wire labels are not consecutive
+            integers in increasing order, or if its initial state is not a product state or a Gaussian
+            state.
+        """
+        if self._wires is None:
+            raise DeviceError(
+                f"The register of {self.name} cannot be changed before the device has wires. Build the device "
+                f"with wires, or apply the operations of the circuit together."
+            )
+        labels = self.wires.tolist()
+        are_integers = self._wire_map is None and all(isinstance(label, (int, np.integer)) for label in labels)
+        if not are_integers or labels != list(range(int(labels[0]), int(labels[0]) + len(labels))):
+            raise DeviceError(
+                f"Wires can only be inserted, traced out or reset on a {self.name} device whose wire labels are "
+                f"consecutive integers in increasing order, since the labels are moved to keep them so. Got "
+                f"the wires {labels if self._wire_map is None else list(self._wire_map)}."
+            )
+        if not isinstance(self.state_prep_op, GaussianStatePrepBase):
+            raise DeviceError(
+                f"Wires can only be inserted, traced out or reset on {self.name} when the initial state is a "
+                f"product state or a Gaussian state. Got {type(self.state_prep_op).__name__}."
+            )
+
+    def _gaussian_state_with_zero_wires(
+        self, state: GaussianStatePrepBase, zero_positions: Sequence[int], wires: Wires
+    ) -> GaussianStatePrep:
+        r"""
+        Return a state on a larger register, with wires in :math:`|0\rangle` between the wires of ``state``.
+
+        A wire in :math:`|0\rangle` has :math:`Z = 1` and is not correlated with the other wires, so the
+        Majorana operators of the wires of ``state`` keep their expectation values: the covariance
+        matrix gets the block of the vacuum on the new wires, and the displacement vector gets zeros. A
+        gate barrier before a wire of ``state`` stays before that wire, on the right of the new wires.
+
+        :param state: The state of the other wires, listed in the order of the register.
+        :type state: GaussianStatePrepBase
+        :param zero_positions: Positions of the wires in :math:`|0\rangle` in the new register.
+        :type zero_positions: Sequence[int]
+        :param wires: The wires of the new register.
+        :type wires: Wires
+        :return: The state on the new register.
+        :rtype: GaussianStatePrep
+        """
+        zero_positions = sorted(int(position) for position in zero_positions)
+        kept_positions = [position for position in range(len(wires)) if position not in zero_positions]
+        vacuum = CovarianceMatrixToolbox.from_polarizations(np.ones(len(zero_positions)))
+        covariance_matrix = CovarianceMatrixToolbox.insert_modes(state.covariance_matrix, vacuum, zero_positions)
+        displacement_vector = None
+        if state.is_displaced():
+            indices = CovarianceMatrixToolbox.majorana_indices(kept_positions)
+            embedding = np.zeros((2 * len(wires), len(indices)))
+            embedding[indices, np.arange(len(indices))] = 1.0
+            kept_displacement = state.displacement_vector  # (..., 2k)
+            embedding = convert_and_cast_like(embedding, kept_displacement)
+            displacement_vector = qml.math.einsum("ai,...i->...a", embedding, kept_displacement)
+        return GaussianStatePrep(
+            covariance_matrix,
+            wires=wires,
+            validate=False,
+            displacement_vector=displacement_vector,
+            barriers=sorted(kept_positions[barrier] for barrier in state.barriers),
+            odd_part_dropped=state.odd_part_dropped,
+        )
+
+    def _initial_circuit_wires(self, circuit: QuantumScript) -> Wires:
+        """Wires that a circuit starts from, for a device that takes its wires from its circuits.
+
+        They are the wires of the circuit, unless it inserts or removes wires: its labels are then
+        followed back to its first register, see
+        :meth:`~matchcake.operations.RegisterOperation.initial_wires`.
+
+        :param circuit: The circuit to execute.
+        :type circuit: QuantumScript
+        :return: The wires of the register before the first operation of the circuit.
+        :rtype: Wires
+        """
+        if not any(isinstance(operation, RegisterOperation) for operation in circuit.operations):
+            return circuit.wires
+        measured_wires = Wires.all_wires([measurement.wires for measurement in circuit.measurements])
+        return RegisterOperation.initial_wires(circuit.operations, measured_wires)
+
+    def _insert_wires(self, wire: Any, n_wires: int, side: str) -> None:
+        """Insert wires in the zero state next to a wire, see :meth:`insert_wires_after`.
+
+        :param wire: Label of the wire next to which the wires are inserted.
+        :type wire: Any
+        :param n_wires: Number of wires to insert.
+        :type n_wires: int
+        :param side: ``"after"`` or ``"before"``.
+        :type side: str
+        :return: None
+        :raises ValueError: If ``wire`` is not a wire of the device or ``n_wires`` is not positive.
+        """
+        self._check_register_operation_supported()
+        if isinstance(n_wires, bool) or not isinstance(n_wires, (int, np.integer)) or n_wires < 1:
+            raise ValueError(
+                f"The number of wires to insert on {self.name} must be a positive integer, got {n_wires!r}."
+            )
+        anchor_position = self._register_positions([wire])[0]
+        first_position = anchor_position + 1 if side == InsertWires.SIDES[0] else anchor_position
+        first_label = int(self.wires[0])
+        new_wires = Wires(range(first_label, first_label + len(self.wires) + int(n_wires)))
+        current_state = self.reduced_state(self.wires, reduced_wires=self.wires, fswap_routing=False)
+        new_positions = list(range(first_position, first_position + int(n_wires)))
+        self._restart_from_state(
+            self._gaussian_state_with_zero_wires(current_state, new_positions, new_wires), new_wires
+        )
+
+    def _register_positions(self, wires: Union[Wires, List[int], int]) -> List[int]:
+        """Positions, in the device wire order, of the wires that a register operation acts on.
+
+        :param wires: Wires of the device.
+        :type wires: Union[Wires, List[int], int]
+        :return: The sorted positions of the wires.
+        :rtype: List[int]
+        :raises ValueError: If a wire is not a wire of the device.
+        """
+        given_wires = Wires(wires)
+        unknown_wires = [wire for wire in given_wires if wire not in self.wires]
+        if unknown_wires:
+            raise ValueError(f"Wires {unknown_wires} are not wires of the device ({self.wires.tolist()}).")
+        return sorted(int(position) for position in self.wires.indices(given_wires))
+
+    def _restart_from_state(self, state: GaussianStatePrepBase, wires: Wires) -> None:
+        """Continue from a state that holds the effect of the operations applied so far, on a new register.
+
+        The operations applied so far and everything computed from them are dropped.
+
+        :param state: The state of the device on ``wires``.
+        :type state: GaussianStatePrepBase
+        :param wires: The wires of the device from now on.
+        :type wires: Wires
+        :return: None
+        """
+        if isinstance(state, GaussianStatePrep):
+            # The state is computed from the current one, and it is brought to the precision of the device.
+            displacement_vector = None
+            if state.is_displaced():
+                displacement_vector = qml.math.cast(state.displacement_vector, self._r_dtype_name)
+            state = GaussianStatePrep(
+                qml.math.cast(state.covariance_matrix, self._r_dtype_name),
+                wires=state.wires,
+                validate=False,
+                displacement_vector=displacement_vector,
+                barriers=state.barriers,
+                odd_part_dropped=state.odd_part_dropped,
+            )
+        if len(wires) != len(self.wires):
+            self.majorana_getter = utils.MajoranaGetter(len(wires), maxsize=256)
+        if wires != self.wires:
+            self._wires = wires
+        self._forget_applied_operations()
+        self._state_prep_op = state
 
     def _extend_inferred_wires(self, wires: Wires) -> Optional[Dict[str, Any]]:
         """Add the wires of new operations to a device that was built without wires.
@@ -1797,6 +2160,7 @@ class NonInteractingFermionicDevice(qml.devices.Device):
         if all(isinstance(label, (int, np.integer)) for label in wires):
             wires = Wires(sorted(wires.tolist()))
         self._wires = wires
+        self._initial_wires = wires
         self._setup_wire_dependent_state()
 
     def _clear_derived_results(self) -> None:
@@ -1979,7 +2343,7 @@ class NonInteractingFermionicDevice(qml.devices.Device):
         kept_positions = [position for position in range(len(self.wires)) if position not in new_positions]
         kept_wires = [self.wires[position] for position in kept_positions]
         operation = operation.to_wires([self.wires[position] for position in new_positions])
-        kept_state = self.reduced_state(kept_wires, reduced_wires=kept_wires)
+        kept_state = self.reduced_state(kept_wires, reduced_wires=kept_wires, fswap_routing=False)
         covariance_matrix = CovarianceMatrixToolbox.insert_modes(
             kept_state.covariance_matrix, operation.covariance_matrix, new_positions
         )
@@ -2280,12 +2644,14 @@ class NonInteractingFermionicDevice(qml.devices.Device):
         :rtype: Any
         """
         self._current_shots = circuit.shots.total_shots
-        if self._wires is None:
-            assert len(circuit.wires) > 1, "At least two wires are required for this device."
-            self._set_inferred_wires(circuit.wires)
-        elif self._has_inferred_wires and len(circuit.wires) > 1 and set(self._wires) != set(circuit.wires):
-            # every circuit starts from a reset device, so the device takes the wires of the circuit
-            self._set_inferred_wires(circuit.wires)
+        if self._wires is None or self._has_inferred_wires:
+            circuit_wires = self._initial_circuit_wires(circuit)
+            if self._wires is None:
+                assert len(circuit_wires) > 1, "At least two wires are required for this device."
+                self._set_inferred_wires(circuit_wires)
+            elif len(circuit_wires) > 1 and set(self._initial_wires or ()) != set(circuit_wires):
+                # every circuit starts from a reset device, so the device takes the wires of the circuit
+                self._set_inferred_wires(circuit_wires)
         self.reset()
         self.apply_generator(iter(circuit.operations))
         if self._current_shots is not None:
@@ -2584,10 +2950,10 @@ class NonInteractingFermionicDevice(qml.devices.Device):
         wires = measurement.wires or self.wires
         if isinstance(measurement, ReducedStateMP):
             return self.reduced_state(
-                wires, reduced_wires=measurement.reduced_wires, gate_barrier=measurement.gate_barrier
+                wires, reduced_wires=measurement.reduced_wires, fswap_routing=measurement.fswap_routing
             )
         if isinstance(measurement, CovarianceMatrixMP):
-            return self.reduced_covariance_matrix(wires, gate_barrier=measurement.gate_barrier)
+            return self.reduced_covariance_matrix(wires, fswap_routing=measurement.fswap_routing)
         wire_indices = self._reduced_wire_indices(wires, any_order=True)
         # When a displacement vector was dropped, the wires on the right of a barrier may have lost their
         # odd part, so every barrier that is not on the right of the measured wires is refused.
@@ -2604,7 +2970,7 @@ class NonInteractingFermionicDevice(qml.devices.Device):
                 f"the positions {crossed_barriers}, left by wires that were traced out. The reduced state "
                 f"of the qubits is then not determined by the covariance matrix of these wires."
             )
-        reduced_covariance = self.reduced_covariance_matrix(wires)
+        reduced_covariance = self.reduced_covariance_matrix(wires, fswap_routing=False)
         if self._has_displacement():
             raise NotImplementedError(
                 f"Measurement {type(measurement).__name__} is only implemented for initial states without "
@@ -2620,7 +2986,19 @@ class NonInteractingFermionicDevice(qml.devices.Device):
         density_matrix = CovarianceMatrixToolbox.to_density_matrix(reduced_covariance)
         return qml.math.cast(density_matrix, self._c_dtype_name)
 
-    def _reduced_barriers(self, wire_indices: Sequence[int]) -> Tuple[int, ...]:
+    def _resolve_fswap_routing(self, fswap_routing: Optional[bool]) -> bool:
+        r"""
+        Return whether an operation moves wires with fSWAP gates, from its keyword and the device.
+
+        :param fswap_routing: The value of the keyword ``fswap_routing`` of the operation, None to take
+            the value given to the device.
+        :type fswap_routing: Optional[bool]
+        :return: Whether wires are moved with fSWAP gates.
+        :rtype: bool
+        """
+        return self.fswap_routing if fswap_routing is None else bool(fswap_routing)
+
+    def _reduced_barriers(self, wire_indices: Sequence[int], fswap_routing: bool = False) -> Tuple[int, ...]:
         r"""
         Gate barriers of the reduced state on the given wire positions, in the order of the kept wires.
 
@@ -2639,22 +3017,30 @@ class NonInteractingFermionicDevice(qml.devices.Device):
         - a barrier before the first kept wire when wires are removed before it and the state has a
           nonzero displacement vector.
 
+        With fSWAP routing, a removed wire is moved with fSWAP gates to the end of the register, or just
+        before the next barrier of the current state, and removed there. Only the barriers of the current
+        state are then left, moved as above.
+
         :param wire_indices: Positions of the kept wires in the device wire order, in increasing order.
         :type wire_indices: Sequence[int]
+        :param fswap_routing: Whether the removed wires are moved with fSWAP gates.
+        :type fswap_routing: bool
         :return: The sorted positions of the barriers of the reduced state.
         :rtype: Tuple[int, ...]
         """
         positions = sorted(int(position) for position in wire_indices)
         is_displaced = self._has_displacement()
         has_odd_part = is_displaced or self._is_odd_part_dropped()
-        barriers = {index for index in range(1, len(positions)) if positions[index] - positions[index - 1] > 1}
+        barriers = set()
+        if not fswap_routing:
+            barriers = {index for index in range(1, len(positions)) if positions[index] - positions[index - 1] > 1}
         for barrier in self.barriers:
             n_kept_before = sum(position < barrier for position in positions)
             if n_kept_before == len(positions):
                 continue
             if n_kept_before > 0 or barrier == 0 or has_odd_part:
                 barriers.add(n_kept_before)
-        if positions[0] > 0 and is_displaced:
+        if positions[0] > 0 and is_displaced and not fswap_routing:
             barriers.add(0)
         return tuple(sorted(barriers))
 
@@ -2683,7 +3069,7 @@ class NonInteractingFermionicDevice(qml.devices.Device):
                 f"The kept wires {kept_wires.tolist()} must be listed in the device wire order "
                 f"({self.wires.tolist()}). Reordering fermionic modes is not a relabeling of qubits, and a "
                 f"reduced state with gate barriers is only defined in the device wire order. Pass "
-                f"gate_barrier=False to get the reduced state of the fermionic modes in this order."
+                f"fswap_routing=True to get the reduced state of the fermionic modes in this order."
             )
         return wire_indices
 
