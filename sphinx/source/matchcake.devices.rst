@@ -7,6 +7,7 @@ Subpackages
 .. toctree::
    :maxdepth: 3
 
+   matchcake.devices.branch_tensor
    matchcake.devices.contraction_strategies
    matchcake.devices.expval_strategies
    matchcake.devices.probability_strategies
