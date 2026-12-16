@@ -58,6 +58,45 @@ class TestCovarianceMatrixToolbox:
             return torch.einsum("...ji,...jk,...kl->...il", sptm, block, sptm)
         return np.einsum("...ji,...jk,...kl->...il", sptm, block, sptm)
 
+    @staticmethod
+    def random_product_moments(n_modes: int, seed: int, batch_size=None, requires_grad=False):
+        """Covariance matrix and displacement vector of a random product state evolved by a random rotation.
+
+        :param n_modes: Number of modes.
+        :type n_modes: int
+        :param seed: Seed of the random generator.
+        :type seed: int
+        :param batch_size: Optional leading batch size.
+        :type batch_size: Optional[int]
+        :param requires_grad: Whether the moments are torch tensors that require a gradient.
+        :type requires_grad: bool
+        :return: The covariance matrix and the displacement vector.
+        """
+        rng = np.random.default_rng(seed)
+        shape = ((n_modes,) if batch_size is None else (batch_size, n_modes)) + (2,)
+        amplitudes = rng.normal(size=shape) + 1j * rng.normal(size=shape)
+        amplitudes = amplitudes / np.linalg.norm(amplitudes, axis=-1, keepdims=True)
+        state = ProductState(amplitudes, wires=range(n_modes))
+        rotation = SingleParticleTransitionMatrixOperation.random_params(wires=list(range(n_modes)), seed=seed).real
+        covariance = np.einsum("ij,...ik,kl->...jl", rotation, np.asarray(state.covariance_matrix), rotation)
+        displacement = np.einsum("ij,...i->...j", rotation, np.asarray(state.displacement_vector))
+        if requires_grad:
+            return torch.tensor(covariance, requires_grad=True), torch.tensor(displacement, requires_grad=True)
+        return covariance, displacement
+
+    @staticmethod
+    def product_state_moments(angles: torch.Tensor):
+        """Covariance matrix and displacement vector of the product state with the given Bloch angles.
+
+        :param angles: Polar and azimuthal angles, shape ``(n, 2)``.
+        :type angles: torch.Tensor
+        :return: The covariance matrix and the displacement vector.
+        """
+        thetas, phis = angles[:, 0], angles[:, 1]
+        amplitudes = torch.stack([torch.cos(thetas / 2) + 0j, torch.sin(thetas / 2) * torch.exp(1j * phis)], dim=-1)
+        state = ProductState(amplitudes, wires=range(len(angles)))
+        return state.covariance_matrix, state.displacement_vector
+
     @pytest.mark.parametrize("polarizations", [[1.0], [1.0, -1.0], [0.3, -0.7, 0.0], [[0.5, 0.5], [-0.2, 1.0]]])
     def test_from_polarizations_entries(self, polarizations):
         polarizations = np.asarray(polarizations)
@@ -694,3 +733,159 @@ class TestCovarianceMatrixToolbox:
 
         with pytest.raises(ValueError, match="distinct positions"):
             CovarianceMatrixToolbox.insert_modes(kept, inserted, wire_indices)
+
+    @pytest.mark.parametrize("batch_size", [None, 3])
+    def test_is_pure(self, batch_size):
+        """From https://github.com/MatchCake/MatchCake/issues/315."""
+        covariance, displacement = self.random_product_moments(3, TEST_SEED, batch_size=batch_size)
+        assert CovarianceMatrixToolbox.is_pure(covariance, displacement)
+        assert CovarianceMatrixToolbox.is_pure(covariance.astype(np.float32), displacement.astype(np.float32))
+        assert not CovarianceMatrixToolbox.is_pure(covariance, np.zeros_like(displacement))
+        reduced = CovarianceMatrixToolbox.reduce(covariance, [0, 1])
+        assert not CovarianceMatrixToolbox.is_pure(reduced, displacement[..., :4])
+
+    def test_is_pure_of_a_batch_with_one_mixed_element(self):
+        """From https://github.com/MatchCake/MatchCake/issues/315."""
+        polarizations = np.array([[1.0, -1.0], [1.0, 0.9]])
+        covariance = CovarianceMatrixToolbox.from_polarizations(polarizations)
+        assert CovarianceMatrixToolbox.is_pure(covariance[:1], np.zeros((1, 4)))
+        assert not CovarianceMatrixToolbox.is_pure(covariance, np.zeros((2, 4)))
+
+    @pytest.mark.parametrize("n_modes", [1, 2, 3])
+    def test_parity_vector_holds_the_expectation_values_with_the_parity(self, n_modes):
+        """From https://github.com/MatchCake/MatchCake/issues/315."""
+        rng = np.random.default_rng(TEST_SEED)
+        amplitudes = rng.normal(size=(n_modes, 2)) + 1j * rng.normal(size=(n_modes, 2))
+        amplitudes = amplitudes / np.linalg.norm(amplitudes, axis=-1, keepdims=True)
+        state_vector, parity = np.ones(1), np.ones(1)
+        for qubit_amplitudes in amplitudes:
+            state_vector = np.kron(state_vector, qubit_amplitudes)
+            parity = np.kron(parity, [1.0, -1.0])
+        state = ProductState(amplitudes, wires=range(n_modes))
+        expected = [
+            (-1j * state_vector.conj() @ get_majorana(index, n_modes) @ (parity * state_vector)).real
+            for index in range(2 * n_modes)
+        ]
+        expected.append((state_vector.conj() @ (parity * state_vector)).real)
+
+        vector = CovarianceMatrixToolbox.parity_vector(state.covariance_matrix, state.displacement_vector)
+
+        np.testing.assert_allclose(
+            np.asarray(vector), expected, atol=ATOL_MATRIX_COMPARISON, rtol=RTOL_MATRIX_COMPARISON
+        )
+
+    @pytest.mark.parametrize("bits, parity", [([0, 0, 0], 1.0), ([1, 0, 0], -1.0), ([1, 0, 1], 1.0), ([1, 1, 1], -1.0)])
+    def test_parity_vector_of_a_basis_state(self, bits, parity):
+        """From https://github.com/MatchCake/MatchCake/issues/315."""
+        state = ProductState.from_basis_state(np.array(bits), wires=range(3))
+        vector = CovarianceMatrixToolbox.parity_vector(state.covariance_matrix, state.displacement_vector)
+        np.testing.assert_allclose(np.asarray(vector), [0.0] * 6 + [parity], atol=ATOL_MATRIX_COMPARISON)
+
+    def test_parity_vector_of_a_batch(self):
+        """From https://github.com/MatchCake/MatchCake/issues/315."""
+        covariance, displacement = self.random_product_moments(3, TEST_SEED, batch_size=4)
+        vectors = CovarianceMatrixToolbox.parity_vector(covariance, displacement)
+        assert vectors.shape == (4, 7)
+        for index in range(4):
+            np.testing.assert_allclose(
+                vectors[index],
+                CovarianceMatrixToolbox.parity_vector(covariance[index], displacement[index]),
+                atol=ATOL_MATRIX_COMPARISON,
+            )
+
+    @pytest.mark.parametrize("thetas", [[0.7, 1.9], [np.pi / 2, np.pi / 2], [0.0, 0.0], [0.0, np.pi]])
+    def test_parity_vector_gradients(self, thetas):
+        """
+        The gradients are also defined where the parity or other entries of the vector vanish.
+
+        From https://github.com/MatchCake/MatchCake/issues/315.
+        """
+        angles = torch.tensor([[theta, 0.4 + index] for index, theta in enumerate(thetas)], dtype=torch.float64)
+
+        def vector_of(parameters):
+            return CovarianceMatrixToolbox.parity_vector(*self.product_state_moments(parameters))
+
+        assert torch.autograd.gradcheck(vector_of, (angles.requires_grad_(),), eps=GRADCHECK_EPS, atol=GRADCHECK_ATOL)
+
+    @pytest.mark.parametrize("wire_indices", [[0], [2], [0, 1], [1, 2], [0, 2]])
+    def test_insert_modes_from_front_keeps_a_pure_product_gaussian(self, wire_indices):
+        """
+        A pure state in front of a pure state is pure, whatever the positions its modes are moved to, and the
+        reduced covariance matrix of the inserted modes is their own.
+
+        From https://github.com/MatchCake/MatchCake/issues/315.
+        """
+        kept = self.random_product_moments(2, TEST_SEED)
+        inserted = self.random_product_moments(len(wire_indices), TEST_SEED + 1)
+
+        covariance, displacement = CovarianceMatrixToolbox.insert_modes_from_front(*kept, *inserted, wire_indices)
+
+        indices = CovarianceMatrixToolbox.majorana_indices(wire_indices)
+        assert isinstance(covariance, np.ndarray)
+        assert CovarianceMatrixToolbox.is_pure(covariance, displacement)
+        np.testing.assert_allclose(CovarianceMatrixToolbox.reduce(covariance, wire_indices), inserted[0])
+        np.testing.assert_allclose(displacement[indices], inserted[1])
+        np.testing.assert_allclose(covariance, -covariance.T, atol=ATOL_MATRIX_COMPARISON)
+
+    def test_insert_modes_from_front_of_product_states_is_their_product(self):
+        """From https://github.com/MatchCake/MatchCake/issues/315."""
+        rng = np.random.default_rng(TEST_SEED)
+        amplitudes = rng.normal(size=(5, 2)) + 1j * rng.normal(size=(5, 2))
+        amplitudes = amplitudes / np.linalg.norm(amplitudes, axis=-1, keepdims=True)
+        front, back, product = (
+            ProductState(block, wires=range(len(block))) for block in (amplitudes[:2], amplitudes[2:], amplitudes)
+        )
+
+        covariance, displacement = CovarianceMatrixToolbox.insert_modes_from_front(
+            back.covariance_matrix,
+            back.displacement_vector,
+            front.covariance_matrix,
+            front.displacement_vector,
+            [0, 1],
+        )
+
+        np.testing.assert_allclose(
+            np.asarray(covariance), np.asarray(product.covariance_matrix), atol=ATOL_MATRIX_COMPARISON
+        )
+        np.testing.assert_allclose(
+            np.asarray(displacement), np.asarray(product.displacement_vector), atol=ATOL_MATRIX_COMPARISON
+        )
+
+    @pytest.mark.parametrize("kept_batch, inserted_batch", [(3, None), (None, 3), (3, 3)])
+    def test_insert_modes_from_front_broadcasts_the_batch_dimensions(self, kept_batch, inserted_batch):
+        """From https://github.com/MatchCake/MatchCake/issues/315."""
+        kept = self.random_product_moments(2, TEST_SEED, batch_size=kept_batch)
+        inserted = self.random_product_moments(1, TEST_SEED + 1, batch_size=inserted_batch)
+
+        covariance, displacement = CovarianceMatrixToolbox.insert_modes_from_front(*kept, *inserted, [1])
+
+        assert covariance.shape == (3, 6, 6) and displacement.shape == (3, 6)
+        for index in range(3):
+            expected = CovarianceMatrixToolbox.insert_modes_from_front(
+                *(moment if kept_batch is None else moment[index] for moment in kept),
+                *(moment if inserted_batch is None else moment[index] for moment in inserted),
+                [1],
+            )
+            np.testing.assert_allclose(covariance[index], expected[0], atol=ATOL_MATRIX_COMPARISON)
+            np.testing.assert_allclose(displacement[index], expected[1], atol=ATOL_MATRIX_COMPARISON)
+
+    @pytest.mark.parametrize("torch_side", ["kept", "inserted", "both"])
+    def test_insert_modes_from_front_is_a_torch_tensor_when_an_input_is(self, torch_side):
+        """From https://github.com/MatchCake/MatchCake/issues/315."""
+        kept = self.random_product_moments(2, TEST_SEED, requires_grad=torch_side in ("kept", "both"))
+        inserted = self.random_product_moments(1, TEST_SEED + 1, requires_grad=torch_side in ("inserted", "both"))
+
+        covariance, displacement = CovarianceMatrixToolbox.insert_modes_from_front(*kept, *inserted, [0])
+        (covariance.triu().sum() + displacement.sum()).backward()
+
+        assert covariance.dtype == displacement.dtype == torch.float64
+        for moment in (*kept, *inserted):
+            if isinstance(moment, torch.Tensor):
+                assert torch.any(moment.grad != 0)
+
+    def test_insert_modes_from_front_rejects_invalid_positions(self):
+        """From https://github.com/MatchCake/MatchCake/issues/315."""
+        kept = self.random_product_moments(2, TEST_SEED)
+        inserted = self.random_product_moments(1, TEST_SEED + 1)
+        with pytest.raises(ValueError, match="distinct positions"):
+            CovarianceMatrixToolbox.insert_modes_from_front(*kept, *inserted, [0, 1])
