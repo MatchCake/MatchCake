@@ -62,6 +62,21 @@ class GaussianStatePrepBase(StatePrepBase):
         """
         return not np.allclose(to_numpy(self.displacement_vector), 0.0, atol=self.DISPLACEMENT_ATOL)
 
+    def tracks_displacement(self) -> bool:
+        r"""
+        Tell whether the displacement vector of the prepared state matters for the values or the gradients.
+
+        The displacement vector of a parametrized product state vanishes when its qubits are in
+        computational-basis states, but its derivatives do not: it must then be kept for the gradients.
+
+        :return: ``True`` when the state is displaced, see :meth:`is_displaced`, or when its displacement
+            vector is in an autograd graph.
+        :rtype: bool
+        """
+        displacement_vector = self.displacement_vector
+        has_graph = isinstance(displacement_vector, torch.Tensor) and displacement_vector.requires_grad
+        return has_graph or self.is_displaced()
+
     @property
     def barriers(self) -> Tuple[int, ...]:
         r"""

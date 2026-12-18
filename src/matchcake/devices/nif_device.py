@@ -1628,7 +1628,8 @@ class NonInteractingFermionicDevice(qml.devices.Device):
         # With a barrier before the first kept wire, the odd observables are refused and the
         # displacement vector of the kept wires, which holds the strings of the removed wires, is dropped.
         is_displacement_dropped = self._has_displacement() and 0 in barriers
-        if self._has_displacement() and not is_displacement_dropped:
+        is_displacement_tracked = routing and 0 not in barriers and self._tracks_displacement()
+        if (self._has_displacement() and not is_displacement_dropped) or is_displacement_tracked:
             indices = CovarianceMatrixToolbox.majorana_indices(wire_indices)
             reduced_displacement = self.displacement_vector[..., indices]  # type: ignore[index]
         # The mark stays as long as a barrier does: the wires that remain without any barrier are on the
@@ -1984,7 +1985,7 @@ class NonInteractingFermionicDevice(qml.devices.Device):
         vacuum = CovarianceMatrixToolbox.from_polarizations(np.ones(len(zero_positions)))
         covariance_matrix = CovarianceMatrixToolbox.insert_modes(state.covariance_matrix, vacuum, zero_positions)
         displacement_vector = None
-        if state.is_displaced():
+        if state.tracks_displacement():
             indices = CovarianceMatrixToolbox.majorana_indices(kept_positions)
             embedding = np.zeros((2 * len(wires), len(indices)))
             embedding[indices, np.arange(len(indices))] = 1.0
@@ -2038,7 +2039,7 @@ class NonInteractingFermionicDevice(qml.devices.Device):
         first_position = anchor_position + 1 if side == InsertWires.SIDES[0] else anchor_position
         first_label = int(self.wires[0])
         new_wires = Wires(range(first_label, first_label + len(self.wires) + int(n_wires)))
-        current_state = self.reduced_state(self.wires, reduced_wires=self.wires, fswap_routing=False)
+        current_state = self.reduced_state(self.wires, reduced_wires=self.wires, fswap_routing=self.fswap_routing)
         new_positions = list(range(first_position, first_position + int(n_wires)))
         self._restart_from_state(
             self._gaussian_state_with_zero_wires(current_state, new_positions, new_wires), new_wires
@@ -2073,7 +2074,7 @@ class NonInteractingFermionicDevice(qml.devices.Device):
         if isinstance(state, GaussianStatePrep):
             # The state is computed from the current one, and it is brought to the precision of the device.
             displacement_vector = None
-            if state.is_displaced():
+            if state.tracks_displacement():
                 displacement_vector = qml.math.cast(state.displacement_vector, self._r_dtype_name)
             state = GaussianStatePrep(
                 qml.math.cast(state.covariance_matrix, self._r_dtype_name),
@@ -2222,12 +2223,15 @@ class NonInteractingFermionicDevice(qml.devices.Device):
         refused:
 
         - both the current state and ``operation`` are product states and no gate has been applied:
-          the amplitudes of the wires of ``operation`` are replaced;
+          the amplitudes of the wires of ``operation`` are replaced. With fSWAP routing, this is only done
+          for computational-basis states, for which the fSWAP gates have no effect. The fSWAP gates that
+          move a superposed qubit across other wires entangle it with them, so such a state is combined
+          as below, whether gates were applied or not;
         - the other wires are in :math:`|0\rangle`: ``operation`` is extended to the device wires, and
           the operations applied so far are dropped;
-        - the wires of ``operation`` follow each other in the device wire order: the current state is
-          reduced to the other wires and combined with ``operation``, see
-          :meth:`_combined_gaussian_state`.
+        - the wires of ``operation`` follow each other in the device wire order, or are any wires of a
+          device with fSWAP routing without gate barrier: the current state is reduced to the other wires
+          and combined with ``operation``, see :meth:`_combined_gaussian_state`.
 
         :param operation: The state preparation to apply.
         :type operation: GaussianStatePrepBase
@@ -2243,14 +2247,48 @@ class NonInteractingFermionicDevice(qml.devices.Device):
         if not isinstance(current, GaussianStatePrepBase):
             return operation.to_wires(self.wires)
         has_gates = self._global_sptm is not None or len(self._records) > 0
-        if isinstance(current, ProductState) and isinstance(operation, ProductState) and not has_gates:
+        is_routing_trivial = not self.fswap_routing or not (
+            current.tracks_displacement() or operation.tracks_displacement()
+        )
+        are_product_states = isinstance(current, ProductState) and isinstance(operation, ProductState)
+        if are_product_states and not has_gates and is_routing_trivial:
             return self._combined_product_state(current, operation)
         kept_positions = [index for index, wire in enumerate(self.wires) if wire not in operation.wires]
-        if self._are_wires_in_zero_state(kept_positions):
+        if self._are_wires_in_zero_state(kept_positions) and not self._has_routed_moments(kept_positions):
             state_prep = operation.to_wires(self.wires)
             self._forget_applied_operations()
             return state_prep
         return self._combined_gaussian_state(operation)
+
+    def _has_routed_moments(self, wire_indices: Sequence[int]) -> bool:
+        r"""
+        Tell whether a state preparation with fSWAP routing must keep the state of wires close to
+        :math:`|0\rangle`.
+
+        :meth:`_are_wires_in_zero_state` reads :math:`\langle Z \rangle`, which only changes at the second
+        order in a small rotation. The displacement vector and the correlations of the wires change at the
+        first order, as do the derivatives of gates and amplitudes whose parameters are at zero. They are
+        lost when these wires are replaced by fresh ones.
+
+        :param wire_indices: Positions of the wires in the device wire order.
+        :type wire_indices: Sequence[int]
+        :return: ``True`` when the current state is in an autograd graph or when the moments of the wires are
+            not the ones of :math:`|0\rangle`, on a device with fSWAP routing and without gate barrier.
+        :rtype: bool
+        """
+        if not self.fswap_routing or self.barriers:
+            return False
+        moments = (self.covariance_matrix, self.displacement_vector)
+        if any(isinstance(moment, torch.Tensor) and moment.requires_grad for moment in moments):
+            return True
+        indices = CovarianceMatrixToolbox.majorana_indices(wire_indices)
+        covariance_matrix, displacement_vector = (torch_utils.to_numpy(moment)[..., indices] for moment in moments)
+        zero_covariance = np.asarray(CovarianceMatrixToolbox.from_polarizations(np.ones(len(self.wires))))[:, indices]
+        atol = GaussianStatePrepBase.DISPLACEMENT_ATOL
+        return not (
+            np.allclose(covariance_matrix, zero_covariance, rtol=0.0, atol=atol)
+            and np.allclose(displacement_vector, 0.0, atol=atol)
+        )
 
     def _are_wires_in_zero_state(self, wire_indices: Sequence[int]) -> bool:
         r"""
@@ -2310,7 +2348,7 @@ class NonInteractingFermionicDevice(qml.devices.Device):
 
     def _combined_gaussian_state(self, operation: GaussianStatePrepBase) -> GaussianStatePrep:
         r"""
-        Return the current state with a contiguous block of the device wires prepared by ``operation``.
+        Return the current state with some of the device wires prepared by ``operation``.
 
         The current state, with the operations applied so far, is reduced to the other wires. The
         operations are then dropped, since the returned state holds their effect. The covariance
@@ -2325,14 +2363,28 @@ class NonInteractingFermionicDevice(qml.devices.Device):
           marked with
           :attr:`~matchcake.operations.state_preparation.GaussianStatePrepBase.odd_part_dropped`.
 
-        :param operation: The state preparation to apply on a contiguous block of the device wires.
+        With fSWAP routing, the state is the one of the circuit where the wires of ``operation`` are moved
+        to the end of the register with fSWAP gates and discarded, then fresh wires are prepared and moved
+        back with fSWAP gates. The fresh wires are prepared at the front of the register when the state of
+        ``operation`` is pure, and at its end otherwise: this leaves no new barrier and keeps both
+        displacement vectors, see
+        :meth:`~matchcake.utils.covariance_matrix_toolbox.CovarianceMatrixToolbox.insert_modes_from_front`.
+        When both states have a displacement vector, the state of ``operation`` must be pure, as a product
+        state is. A barrier of the current state before the wires of ``operation`` stops the routing to the
+        front, and the displacement vector of ``operation`` is then dropped as above.
+
+        :param operation: The state preparation to apply on a contiguous block of the device wires, or on
+            any of them with fSWAP routing when neither state has a gate barrier.
         :type operation: GaussianStatePrepBase
         :return: The state preparation on the device wires.
         :rtype: GaussianStatePrep
-        :raises DeviceError: If the wires of ``operation`` are not contiguous in the device wire order.
+        :raises DeviceError: If the wires of ``operation`` are not contiguous in the device wire order, unless
+            they are routed, or if a mixed state with a displacement vector is routed next to a state with a
+            displacement vector.
         """
         new_positions = sorted(self.wires.index(wire) for wire in operation.wires)
-        if not CovarianceMatrixToolbox.are_wires_contiguous(new_positions):
+        can_move_any_wire = self.fswap_routing and not self.barriers and not operation.barriers
+        if not CovarianceMatrixToolbox.are_wires_contiguous(new_positions) and not can_move_any_wire:
             raise DeviceError(
                 f"{operation.name} on the wires {operation.wires.tolist()} cannot be applied on a {self.name} "
                 f"device whose other wires are not in the zero state: a state preparation that keeps the "
@@ -2343,19 +2395,48 @@ class NonInteractingFermionicDevice(qml.devices.Device):
         kept_positions = [position for position in range(len(self.wires)) if position not in new_positions]
         kept_wires = [self.wires[position] for position in kept_positions]
         operation = operation.to_wires([self.wires[position] for position in new_positions])
-        kept_state = self.reduced_state(kept_wires, reduced_wires=kept_wires, fswap_routing=False)
+        kept_state = self.reduced_state(kept_wires, reduced_wires=kept_wires, fswap_routing=self.fswap_routing)
         covariance_matrix = CovarianceMatrixToolbox.insert_modes(
             kept_state.covariance_matrix, operation.covariance_matrix, new_positions
         )
         barriers = {kept_positions[barrier] for barrier in kept_state.barriers}
         barriers.update(new_positions[barrier] for barrier in operation.barriers)
+        if self.fswap_routing and operation.barriers and new_positions[-1] + 1 < len(self.wires):
+            # The barriers of the prepared state only hold inside its block, so they end before the next kept wire.
+            barriers.add(new_positions[-1] + 1)
         odd_part_dropped = kept_state.odd_part_dropped or operation.odd_part_dropped
+        # With fSWAP routing, a pure prepared state is moved to the front of the register, where its
+        # Majorana operators hold no Jordan-Wigner string, unless a barrier of the current state blocks it.
+        is_routed_to_front = self.fswap_routing and not any(barrier <= new_positions[0] for barrier in barriers)
+        keeps_prepared_displacement = operation.is_displaced() and (new_positions[0] == 0 or is_routed_to_front)
+        if is_routed_to_front and self._is_prepared_at_front(kept_state, operation):
+            covariance_matrix, displacement_vector = CovarianceMatrixToolbox.insert_modes_from_front(
+                kept_state.covariance_matrix,
+                kept_state.displacement_vector,
+                operation.covariance_matrix,
+                operation.displacement_vector,
+                new_positions,
+            )
+            state_prep = GaussianStatePrep(
+                covariance_matrix,
+                wires=self.wires,
+                validate=False,
+                displacement_vector=displacement_vector,
+                barriers=sorted(barriers),
+                odd_part_dropped=odd_part_dropped,
+            )
+            self._forget_applied_operations()
+            return state_prep
         displaced_state, displaced_positions = None, kept_positions
-        if kept_state.is_displaced():
+        if kept_state.tracks_displacement():
             displaced_state = kept_state
-        if operation.is_displaced() and new_positions[0] > 0:
+        if operation.is_displaced() and not keeps_prepared_displacement:
             barriers.add(new_positions[0])
             odd_part_dropped = True
+            if self.fswap_routing and new_positions[-1] + 1 < len(self.wires):
+                # The words that are odd both on the prepared wires and on the wires after them need the
+                # dropped vector. Without routing, the reduced state already brings this barrier.
+                barriers.add(new_positions[-1] + 1)
         elif operation.is_displaced():
             # The reduced state of the wires that follow has no displacement vector.
             displaced_state, displaced_positions = operation, new_positions
@@ -2381,6 +2462,42 @@ class NonInteractingFermionicDevice(qml.devices.Device):
         )
         self._forget_applied_operations()
         return state_prep
+
+    def _is_prepared_at_front(self, kept_state: GaussianStatePrep, operation: GaussianStatePrepBase) -> bool:
+        r"""
+        Tell whether a state prepared with fSWAP routing is combined with the other wires from the front.
+
+        Every pure state is prepared at the front of the register, so the result is continuous in the
+        parameters of the prepared state, also where its displacement vector vanishes. The front and the
+        end of the register give the same state when neither state has a displacement vector, and the
+        covariance matrices are then put next to each other as they are.
+
+        A mixed state is never combined from the front. It is prepared at the end of the register when it
+        has no displacement vector. When the other wires have none, its covariance matrix and its
+        displacement vector are put next to theirs as they are.
+
+        :param kept_state: The state of the other wires.
+        :type kept_state: GaussianStatePrep
+        :param operation: The state preparation, on the wires it prepares.
+        :type operation: GaussianStatePrepBase
+        :return: ``True`` when the state is combined with
+            :meth:`~matchcake.utils.covariance_matrix_toolbox.CovarianceMatrixToolbox.insert_modes_from_front`.
+        :rtype: bool
+        :raises DeviceError: If both states have a displacement vector and the prepared one is mixed.
+        """
+        if not (operation.tracks_displacement() or kept_state.tracks_displacement()):
+            return False
+        is_pure = CovarianceMatrixToolbox.is_pure(operation.covariance_matrix, operation.displacement_vector)
+        if not is_pure and operation.is_displaced() and kept_state.is_displaced():
+            raise DeviceError(
+                f"{operation.name} on the wires {operation.wires.tolist()} cannot be applied on a {self.name} "
+                f"device with fswap_routing=True: it prepares a mixed state with a nonzero displacement "
+                f"vector while the state of the other wires also has a nonzero displacement vector. Their "
+                f"product is a Gaussian state only when the prepared state is pure, such as a product "
+                f"state. Prepare a pure state, or one without a displacement vector, or reset the device to "
+                f"start the other wires in the zero state."
+            )
+        return is_pure
 
     def _asarray(self, x: TensorLike, dtype: Any = None) -> TensorLike:
         r"""
@@ -2835,6 +2952,17 @@ class NonInteractingFermionicDevice(qml.devices.Device):
         """
         state_prep = self.state_prep_op
         return isinstance(state_prep, GaussianStatePrepBase) and state_prep.is_displaced()
+
+    def _tracks_displacement(self) -> bool:
+        r"""
+        Tell whether the displacement vector of the current state matters for the values or the gradients.
+
+        :return: ``True`` when the one of the initial state does, see
+            :meth:`~matchcake.operations.state_preparation.GaussianStatePrepBase.tracks_displacement`.
+        :rtype: bool
+        """
+        state_prep = self.state_prep_op
+        return isinstance(state_prep, GaussianStatePrepBase) and state_prep.tracks_displacement()
 
     def _is_odd_part_dropped(self) -> bool:
         r"""

@@ -99,3 +99,18 @@ class TestGaussianStatePrepBase:
         extended = prep.to_wires([0, 1])
         assert isinstance(extended, GaussianStatePrepBase)
         assert extended.wires == Wires([0, 1])
+
+    def test_tracks_displacement_of_a_displaced_state_or_of_a_state_in_an_autograd_graph(self):
+        """
+        A parametrized state whose displacement vector vanishes still tracks it for its gradients.
+
+        From https://github.com/MatchCake/MatchCake/issues/315.
+        """
+        basis_amplitudes = np.array([[1.0, 0.0], [0.0, 1.0]], dtype=complex)
+        assert ProductState(self.random_amplitudes(2), wires=range(2)).tracks_displacement()
+        assert not ProductState(basis_amplitudes, wires=range(2)).tracks_displacement()
+        assert not ProductState(torch.tensor(basis_amplitudes), wires=range(2)).tracks_displacement()
+        parametrized = ProductState(torch.tensor(basis_amplitudes, requires_grad=True), wires=range(2))
+        assert parametrized.tracks_displacement()
+        assert not parametrized.is_displaced()
+        assert not GaussianStatePrep(np.zeros((4, 4)), wires=[0, 1]).tracks_displacement()

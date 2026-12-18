@@ -174,6 +174,60 @@ class DenseRegisterOracle:
         self.insert_zero(len(self.register))
         self.apply([fSWAP(wires=[wire, wire + 1]) for wire in reversed(range(position, len(self.register) - 1))])
 
+    def prepare(self, positions: Sequence[int], amplitudes: np.ndarray, to_front: bool) -> None:
+        r"""Prepare single-qubit states on wires of the register with fSWAP routing.
+
+        See :meth:`prepare_vector`, with the product state of the given single-qubit states.
+
+        :param positions: Positions of the prepared wires, in increasing order.
+        :type positions: Sequence[int]
+        :param amplitudes: Amplitudes of the prepared qubits, shape ``(len(positions), 2)``.
+        :type amplitudes: np.ndarray
+        :param to_front: Whether the fresh qubits are prepared at the front of the register.
+        :type to_front: bool
+        :return: None
+        """
+        block_vector = np.ones(1, dtype=complex)
+        for qubit_amplitudes in amplitudes:
+            block_vector = np.kron(block_vector, qubit_amplitudes)
+        self.prepare_vector(positions, block_vector, to_front)
+
+    def prepare_vector(
+        self, positions: Sequence[int], block_vector: np.ndarray, to_front: bool, n_ancillas: int = 0
+    ) -> None:
+        r"""Prepare a state on wires of the register with fSWAP routing.
+
+        The wires are moved to the end of the register with fSWAP gates and discarded. Fresh qubits are
+        put in the given state at the end of the register, or at its front when ``to_front`` is set,
+        and moved back to the positions with fSWAP gates. A mixed state is given by a purification: its
+        last ``n_ancillas`` qubits are kept in the state vector but are never wires of the register.
+
+        :param positions: Positions of the prepared wires, in increasing order.
+        :type positions: Sequence[int]
+        :param block_vector: State vector of the prepared qubits followed by the ancillas, of size
+            ``2 ** (len(positions) + n_ancillas)``.
+        :type block_vector: np.ndarray
+        :param to_front: Whether the fresh qubits are prepared at the front of the register.
+        :type to_front: bool
+        :param n_ancillas: Number of ancilla qubits that purify the prepared state.
+        :type n_ancillas: int
+        :return: None
+        """
+        for position in reversed(positions):
+            self.trace_out(position, fswap_routing=True)
+        n_prepared = len(positions)
+        n_qubits = int(np.log2(self.state.shape[0]))
+        self.state = np.kron(self.state, block_vector)
+        first_position = 0 if to_front else len(self.register)
+        self.register[first_position:first_position] = list(range(n_qubits, n_qubits + n_prepared))
+        if to_front:
+            for index in reversed(range(n_prepared)):
+                self.apply([fSWAP(wires=[wire, wire + 1]) for wire in range(index, positions[index])])
+            return
+        for index in range(n_prepared):
+            start = first_position + index
+            self.apply([fSWAP(wires=[wire, wire + 1]) for wire in reversed(range(positions[index], start))])
+
     def expval(self, letters: str) -> float:
         """Expectation value of a Pauli word on the register.
 
@@ -187,6 +241,18 @@ class DenseRegisterOracle:
         for letter, qubit in zip(letters, self.register):
             tensor = np.moveaxis(np.tensordot(self.PAULIS[letter], tensor, axes=([1], [qubit])), 0, qubit)
         return float(np.vdot(self.state, tensor.reshape(-1)).real)
+
+    def probabilities(self) -> np.ndarray:
+        """Probabilities of the computational-basis states of the register.
+
+        :return: The probabilities, shape ``(2 ** n_wires,)``, with the first wire as the most significant bit.
+        :rtype: np.ndarray
+        """
+        n_qubits = int(np.log2(self.state.shape[0]))
+        tensor = (np.abs(self.state) ** 2).reshape([2] * n_qubits)
+        removed_qubits = [qubit for qubit in range(n_qubits) if qubit not in self.register]
+        tensor = np.moveaxis(tensor, self.register + removed_qubits, range(n_qubits))
+        return tensor.reshape(2 ** len(self.register), -1).sum(axis=-1)
 
     def compare(self, device: Any) -> Tuple[int, int]:
         """Compare every Pauli word of the register with a device, which may refuse some of them.
